@@ -26,6 +26,7 @@ type OAuth2BearerAuthenticator struct {
 	// Optional OIDC ID token validation
 	validateIDToken bool
 	oidcIssuer      string
+	oidcCache       *oidcCache
 	// Cookie-based auth settings
 	useCookies   bool
 	cookieName   string
@@ -76,6 +77,7 @@ func NewOAuth2BearerAuthenticator(cfg OAuth2Config) *OAuth2BearerAuthenticator {
 		},
 		secret:     []byte(cfg.Secret),
 		stateStore: NewMemoryStateStore(),
+		oidcCache:  newOIDCCache(),
 		exp:        86400, // Default 1 day
 	}
 }
@@ -270,7 +272,7 @@ func (a *OAuth2BearerAuthenticator) callback(c *gin.Context) {
 	if a.validateIDToken {
 		if raw := token.Extra("id_token"); raw != nil {
 			idToken, _ := raw.(string)
-			claims, err := validateIDTokenWithIssuer(c.Request.Context(), boundedHTTPClient(a.httpClient, a.httpTimeout), idToken, a.oidcIssuer, a.config.ClientID, expectedNonce)
+			claims, err := validateIDTokenWithIssuerCached(c.Request.Context(), boundedHTTPClient(a.httpClient, a.httpTimeout), a.oidcCache, idToken, a.oidcIssuer, a.config.ClientID, expectedNonce)
 			if err != nil {
 				c.Redirect(302, a.loginSuccessRedirect+"?error="+url.QueryEscape("invalid_id_token")+"&error_description="+url.QueryEscape("Invalid ID token"))
 				return
@@ -369,13 +371,7 @@ func (a *OAuth2BearerAuthenticator) EnableOIDCValidation(issuer string) *OAuth2B
 	return a
 }
 
-// EnableCookieAuth enables cookie-based authentication instead of URL token passing.
-// When enabled, the OAuth callback will set an HTTP-only cookie with the JWT token
-// instead of passing it via URL query parameter.
-// Parameters:
-//   - cookieName: The name of the cookie to set (e.g., "mtnai_token")
-//   - cookieDomain: The domain for the cookie (e.g., ".mtnmedia.group" for cross-subdomain)
-//   - secure: Whether to only send the cookie over HTTPS
+// EnableCookieAuth enables HttpOnly cookie-based auth (instead of passing the JWT in the redirect URL).
 func (a *OAuth2BearerAuthenticator) EnableCookieAuth(cookieName, cookieDomain string, secure bool) *OAuth2BearerAuthenticator {
 	a.useCookies = true
 	a.cookieName = cookieName
@@ -394,9 +390,7 @@ func (a *OAuth2BearerAuthenticator) OnLogout(fn func(*gin.Context)) *OAuth2Beare
 	return a
 }
 
-// OnLogin registers a callback invoked after the user is resolved but before the JWT is signed.
-// The returned map is merged into the token as custom claims (reserved claims cannot be overridden),
-// and a non-nil error aborts the login. Use it to create a session and return its id as a claim.
+// OnLogin registers a post-login hook whose returned claims merge into the JWT without overriding reserved claims.
 func (a *OAuth2BearerAuthenticator) OnLogin(fn func(*gin.Context, model.User) (map[string]any, error)) *OAuth2BearerAuthenticator {
 	a.onLogin = fn
 	return a
@@ -408,9 +402,7 @@ func (a *OAuth2BearerAuthenticator) EnableStateCookie() *OAuth2BearerAuthenticat
 	return a
 }
 
-// SetStateStore sets a custom OAuthStateStore for storing OAuth2 state, PKCE verifiers, and nonces.
-// Use this to share state across multiple instances (e.g., with Redis via FuncStateStore).
-// By default, an in-memory store is used which only works for single-instance deployments.
+// SetStateStore sets a custom OAuthStateStore (e.g. Redis via FuncStateStore) for multi-instance deployments.
 func (a *OAuth2BearerAuthenticator) SetStateStore(store OAuthStateStore) *OAuth2BearerAuthenticator {
 	a.stateStore = store
 	return a
@@ -423,8 +415,8 @@ func (a *OAuth2BearerAuthenticator) createToken(user model.User, extraClaims map
 	for k, v := range extraClaims {
 		claims[k] = v
 	}
-	claims["iss"] = "Octanox Auth"
-	claims["aud"] = "octanox"
+	claims["iss"] = sessionJWTIssuer
+	claims["aud"] = sessionJWTAudience
 	claims["sub"] = user.ID()
 	claims["exp"] = time.Now().Add(time.Second * time.Duration(a.exp)).Unix()
 	claims["iat"] = currTime
@@ -436,13 +428,14 @@ func (a *OAuth2BearerAuthenticator) createToken(user model.User, extraClaims map
 }
 
 func (a *OAuth2BearerAuthenticator) extractToken(tokenString string) (*uuid.UUID, map[string]any) {
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, jwt.ErrSignatureInvalid
-		}
-
+	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 		return a.secret, nil
-	})
+	},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(sessionJWTIssuer),
+		jwt.WithAudience(sessionJWTAudience),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil, nil
 	}

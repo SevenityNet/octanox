@@ -91,11 +91,16 @@ func (a *BearerAuthenticator) login(c *gin.Context) {
 	})
 }
 
+const (
+	sessionJWTIssuer   = "Octanox Auth"
+	sessionJWTAudience = "octanox"
+)
+
 func (a *BearerAuthenticator) createToken(user model.User) (string, error) {
 	currTime := time.Now().Unix()
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"iss": "Octanox Auth",
-		"aud": "octanox",
+		"iss": sessionJWTIssuer,
+		"aud": sessionJWTAudience,
 		"sub": user.ID(),
 		"exp": time.Now().Add(time.Second * time.Duration(a.exp)).Unix(),
 		"iat": currTime,
@@ -107,24 +112,25 @@ func (a *BearerAuthenticator) createToken(user model.User) (string, error) {
 }
 
 func (a *BearerAuthenticator) extractToken(tokenString string) *uuid.UUID {
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, jwt.ErrSignatureInvalid
-		}
-
+	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 		return a.secret, nil
-	})
+	},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(sessionJWTIssuer),
+		jwt.WithAudience(sessionJWTAudience),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil
 	}
 
 	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		subClaim, ok := claims["sub"]
+		subStr, ok := claims["sub"].(string)
 		if !ok {
 			return nil
 		}
 
-		subject, err := uuid.Parse(subClaim.(string))
+		subject, err := uuid.Parse(subStr)
 		if err != nil {
 			return nil
 		}

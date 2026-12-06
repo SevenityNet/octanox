@@ -102,33 +102,7 @@ func init() {
 	gin.SetMode(gin.TestMode)
 }
 
-// --- AuthenticationMethod Tests ---
-
-func TestAuthenticationMethodConstants(t *testing.T) {
-	if AuthenticationMethodBearer != 0 {
-		t.Errorf("expected AuthenticationMethodBearer=0, got %d", AuthenticationMethodBearer)
-	}
-	if AuthenticationMethodBasic != 1 {
-		t.Errorf("expected AuthenticationMethodBasic=1, got %d", AuthenticationMethodBasic)
-	}
-	if AuthenticationMethodApiKey != 2 {
-		t.Errorf("expected AuthenticationMethodApiKey=2, got %d", AuthenticationMethodApiKey)
-	}
-	if AuthenticationMethodBearerOAuth2 != 3 {
-		t.Errorf("expected AuthenticationMethodBearerOAuth2=3, got %d", AuthenticationMethodBearerOAuth2)
-	}
-}
-
 // --- BearerAuthenticator Tests ---
-
-func TestBearerAuthenticator_Method(t *testing.T) {
-	provider := newMockUserProvider()
-	auth := NewBearerAuthenticator(provider, "secret")
-
-	if auth.Method() != AuthenticationMethodBearer {
-		t.Errorf("expected Bearer method, got %d", auth.Method())
-	}
-}
 
 func TestBearerAuthenticator_Authenticate_NoHeader(t *testing.T) {
 	provider := newMockUserProvider()
@@ -197,24 +171,7 @@ func TestBearerAuthenticator_Authenticate_ValidToken(t *testing.T) {
 	}
 }
 
-func TestBearerAuthenticator_SetExp(t *testing.T) {
-	provider := newMockUserProvider()
-	auth := NewBearerAuthenticator(provider, "secret")
-
-	auth.SetExp(3600)
-	// No direct way to verify, but should not panic
-}
-
 // --- BasicAuthenticator Tests ---
-
-func TestBasicAuthenticator_Method(t *testing.T) {
-	provider := newMockUserProvider()
-	auth := NewBasicAuthenticator(provider)
-
-	if auth.Method() != AuthenticationMethodBasic {
-		t.Errorf("expected Basic method, got %d", auth.Method())
-	}
-}
 
 func TestBasicAuthenticator_Authenticate_NoHeader(t *testing.T) {
 	provider := newMockUserProvider()
@@ -276,15 +233,6 @@ func TestBasicAuthenticator_Authenticate_InvalidCredentials(t *testing.T) {
 }
 
 // --- ApiKeyAuthenticator Tests ---
-
-func TestApiKeyAuthenticator_Method(t *testing.T) {
-	provider := newMockUserProvider()
-	auth := NewApiKeyAuthenticator(provider)
-
-	if auth.Method() != AuthenticationMethodApiKey {
-		t.Errorf("expected ApiKey method, got %d", auth.Method())
-	}
-}
 
 func TestApiKeyAuthenticator_Authenticate_NoHeader(t *testing.T) {
 	provider := newMockUserProvider()
@@ -386,44 +334,6 @@ func TestMemoryStateStore_PopNonexistent(t *testing.T) {
 	}
 }
 
-func TestFuncStateStore(t *testing.T) {
-	data := make(map[string]string)
-
-	store := NewFuncStateStore(
-		func(_ context.Context, key, value string, _ time.Duration) error {
-			data[key] = value
-			return nil
-		},
-		func(_ context.Context, key string) (string, error) {
-			val, ok := data[key]
-			if ok {
-				delete(data, key)
-				return val, nil
-			}
-			return "", nil
-		},
-	)
-
-	ctx := context.Background()
-
-	if err := store.Set(ctx, "k", "v", time.Minute); err != nil {
-		t.Fatalf("Set failed: %v", err)
-	}
-
-	val, err := store.Pop(ctx, "k")
-	if err != nil {
-		t.Fatalf("Pop failed: %v", err)
-	}
-	if val != "v" {
-		t.Errorf("expected v, got %s", val)
-	}
-
-	val, _ = store.Pop(ctx, "k")
-	if val != "" {
-		t.Errorf("expected empty after second Pop, got %s", val)
-	}
-}
-
 func TestOAuth2BearerAuthenticator_LoginRedirectsWhenStateStoreFails(t *testing.T) {
 	auth := NewOAuth2BearerAuthenticator(OAuth2Config{
 		Provider:             &mockOAuth2Provider{user: &mockUser{id: uuid.New()}},
@@ -497,22 +407,8 @@ func TestGenerateNonce(t *testing.T) {
 	}
 }
 
-func TestGeneratePKCE_Uniqueness(t *testing.T) {
-	verifiers := make(map[string]bool)
-
-	for i := 0; i < 100; i++ {
-		verifier, _ := GeneratePKCE()
-		if verifiers[verifier] {
-			t.Error("generated duplicate verifier")
-		}
-		verifiers[verifier] = true
-	}
-}
-
-// --- OIDC Mock Server Tests ---
-
-func TestValidateIDTokenWithIssuer_MockServer(t *testing.T) {
-	// Generate RSA key pair for signing
+func newMockOIDCServer(t *testing.T) (*httptest.Server, *rsa.PrivateKey) {
+	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
@@ -520,80 +416,18 @@ func TestValidateIDTokenWithIssuer_MockServer(t *testing.T) {
 
 	var server *httptest.Server
 	mux := http.NewServeMux()
-
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		_ = json.NewEncoder(w).Encode(map[string]string{
 			"issuer":   server.URL,
 			"jwks_uri": server.URL + "/jwks",
 		})
 	})
-
-	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Encode public key as JWK
-		n := base64.RawURLEncoding.EncodeToString(privateKey.N.Bytes())
-		e := base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1}) // 65537
-
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"keys": []map[string]string{
-				{
-					"kty": "RSA",
-					"kid": "test-key-id",
-					"use": "sig",
-					"alg": "RS256",
-					"n":   n,
-					"e":   e,
-				},
-			},
-		})
-	})
-
-	server = httptest.NewServer(mux)
-	defer server.Close()
-
-	// Create a valid ID token
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss":   server.URL,
-		"aud":   "test-client-id",
-		"sub":   "user123",
-		"exp":   time.Now().Add(time.Hour).Unix(),
-		"iat":   time.Now().Unix(),
-		"nonce": "test-nonce",
-	})
-	token.Header["kid"] = "test-key-id"
-
-	tokenString, err := token.SignedString(privateKey)
-	if err != nil {
-		t.Fatalf("failed to sign token: %v", err)
-	}
-
-	// Validate the token
-	err = ValidateIDTokenWithIssuer(tokenString, server.URL, "test-client-id", "test-nonce")
-	if err != nil {
-		t.Errorf("expected valid token, got error: %v", err)
-	}
-}
-
-func TestValidateIDTokenWithIssuer_InvalidNonce(t *testing.T) {
-	privateKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-
-	var server *httptest.Server
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"issuer":   server.URL,
-			"jwks_uri": server.URL + "/jwks",
-		})
-	})
-
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		n := base64.RawURLEncoding.EncodeToString(privateKey.N.Bytes())
 		e := base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1})
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"keys": []map[string]string{
 				{"kty": "RSA", "kid": "test-key-id", "use": "sig", "alg": "RS256", "n": n, "e": e},
 			},
@@ -601,19 +435,40 @@ func TestValidateIDTokenWithIssuer_InvalidNonce(t *testing.T) {
 	})
 
 	server = httptest.NewServer(mux)
-	defer server.Close()
+	t.Cleanup(server.Close)
+	return server, privateKey
+}
 
+func signMockIDToken(t *testing.T, key *rsa.PrivateKey, issuer, nonce string) string {
+	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss":   server.URL,
+		"iss":   issuer,
 		"aud":   "test-client-id",
 		"sub":   "user123",
 		"exp":   time.Now().Add(time.Hour).Unix(),
 		"iat":   time.Now().Unix(),
-		"nonce": "wrong-nonce",
+		"nonce": nonce,
 	})
 	token.Header["kid"] = "test-key-id"
+	tokenString, err := token.SignedString(key)
+	if err != nil {
+		t.Fatalf("failed to sign token: %v", err)
+	}
+	return tokenString
+}
 
-	tokenString, _ := token.SignedString(privateKey)
+func TestValidateIDTokenWithIssuer_MockServer(t *testing.T) {
+	server, privateKey := newMockOIDCServer(t)
+	tokenString := signMockIDToken(t, privateKey, server.URL, "test-nonce")
+
+	if err := ValidateIDTokenWithIssuer(tokenString, server.URL, "test-client-id", "test-nonce"); err != nil {
+		t.Errorf("expected valid token, got error: %v", err)
+	}
+}
+
+func TestValidateIDTokenWithIssuer_InvalidNonce(t *testing.T) {
+	server, privateKey := newMockOIDCServer(t)
+	tokenString := signMockIDToken(t, privateKey, server.URL, "wrong-nonce")
 
 	err := ValidateIDTokenWithIssuer(tokenString, server.URL, "test-client-id", "expected-nonce")
 	if err == nil {

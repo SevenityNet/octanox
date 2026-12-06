@@ -8,172 +8,70 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestFromMap(t *testing.T) {
-	m := map[string]interface{}{
-		"key1": "value1",
-		"key2": 42,
-	}
-
-	ctx := FromMap(m)
-
-	if v, ok := ctx["key1"]; !ok || v != "value1" {
-		t.Errorf("expected key1=value1, got %v", v)
-	}
-	if v, ok := ctx["key2"]; !ok || v != 42 {
-		t.Errorf("expected key2=42, got %v", v)
-	}
-}
-
 func TestFromQuery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodGet, "/?name=test&ids=1&ids=2", nil)
 
-	ctx := FromQuery(c)
-
-	if v, ok := ctx["name"]; !ok || v != "test" {
-		t.Errorf("expected name=test, got %v", v)
+	got := FromQuery(c)
+	if v, ok := got.GetString("name"); !ok || v != "test" {
+		t.Fatalf("name = (%q, %v), want (test, true)", v, ok)
 	}
-
-	if v, ok := ctx["ids"]; !ok {
-		t.Errorf("expected ids to exist")
-	} else {
-		ids, ok := v.([]string)
-		if !ok {
-			t.Errorf("expected ids to be []string, got %T", v)
-		} else if len(ids) != 2 || ids[0] != "1" || ids[1] != "2" {
-			t.Errorf("expected ids=[1,2], got %v", ids)
-		}
+	if ids, ok := got.GetStringSlice("ids"); !ok || len(ids) != 2 || ids[0] != "1" || ids[1] != "2" {
+		t.Fatalf("ids = (%v, %v), want ([1 2], true)", ids, ok)
 	}
 }
 
-func TestContextSet(t *testing.T) {
-	ctx := make(Context)
-	result := ctx.Set("key", "value")
+func TestContextAccessors(t *testing.T) {
+	c := FromMap(map[string]interface{}{
+		"str":   "hello",
+		"num":   42,
+		"flt":   3.14,
+		"yes":   true,
+		"no":    false,
+		"slice": []string{"a", "b"},
+	}).Set("extra", "ok")
 
-	// Verify chaining works by checking the result has the value
-	if v, ok := result["key"]; !ok || v != "value" {
-		t.Error("Set should return the same context for chaining")
+	if !c.Has("extra") || c.Has("missing") {
+		t.Fatalf("Has mismatch: extra=%v missing=%v", c.Has("extra"), c.Has("missing"))
 	}
-	if v, ok := ctx["key"]; !ok || v != "value" {
-		t.Errorf("expected key=value, got %v", v)
+	if v, ok := c.Get("extra"); !ok || v != "ok" {
+		t.Fatalf("Get(extra) = (%v, %v)", v, ok)
 	}
-}
-
-func TestContextHas(t *testing.T) {
-	ctx := Context{"key": "value"}
-
-	if !ctx.Has("key") {
-		t.Error("expected Has(key) to return true")
+	if v, ok := c.Get("missing"); ok || v != nil {
+		t.Fatalf("Get(missing) = (%v, %v)", v, ok)
 	}
-	if ctx.Has("nonexistent") {
-		t.Error("expected Has(nonexistent) to return false")
+	if s, ok := c.GetString("str"); !ok || s != "hello" {
+		t.Fatalf("GetString(str) = (%q, %v)", s, ok)
 	}
-}
-
-func TestContextGet(t *testing.T) {
-	ctx := Context{"key": "value"}
-
-	v, ok := ctx.Get("key")
-	if !ok || v != "value" {
-		t.Errorf("expected (value, true), got (%v, %v)", v, ok)
+	if s, ok := c.GetString("num"); ok || s != "" {
+		t.Fatalf("GetString(num) = (%q, %v)", s, ok)
 	}
-
-	v, ok = ctx.Get("nonexistent")
-	if ok || v != nil {
-		t.Errorf("expected (nil, false), got (%v, %v)", v, ok)
+	if n, ok := c.GetInt("num"); !ok || n != 42 {
+		t.Fatalf("GetInt(num) = (%d, %v)", n, ok)
 	}
-}
-
-func TestContextGetString(t *testing.T) {
-	ctx := Context{"str": "hello", "notStr": 42}
-
-	s, ok := ctx.GetString("str")
-	if !ok || s != "hello" {
-		t.Errorf("expected (hello, true), got (%v, %v)", s, ok)
+	if n, ok := c.GetInt("str"); ok || n != 0 {
+		t.Fatalf("GetInt(str) = (%d, %v)", n, ok)
 	}
-
-	s, ok = ctx.GetString("notStr")
-	if ok || s != "" {
-		t.Errorf("expected (, false), got (%v, %v)", s, ok)
+	if f, ok := c.GetFloat("flt"); !ok || f != 3.14 {
+		t.Fatalf("GetFloat(flt) = (%v, %v)", f, ok)
 	}
-
-	s, ok = ctx.GetString("nonexistent")
-	if ok || s != "" {
-		t.Errorf("expected (, false), got (%v, %v)", s, ok)
+	if f, ok := c.GetFloat("str"); ok || f != 0 {
+		t.Fatalf("GetFloat(str) = (%v, %v)", f, ok)
 	}
-}
-
-func TestContextGetInt(t *testing.T) {
-	ctx := Context{"num": 42, "notNum": "hello"}
-
-	n, ok := ctx.GetInt("num")
-	if !ok || n != 42 {
-		t.Errorf("expected (42, true), got (%v, %v)", n, ok)
+	if b, ok := c.GetBool("yes"); !ok || !b {
+		t.Fatalf("GetBool(yes) = (%v, %v)", b, ok)
 	}
-
-	n, ok = ctx.GetInt("notNum")
-	if ok || n != 0 {
-		t.Errorf("expected (0, false), got (%v, %v)", n, ok)
+	if b, ok := c.GetBool("no"); !ok || b {
+		t.Fatalf("GetBool(no) = (%v, %v)", b, ok)
 	}
-}
-
-func TestContextGetFloat(t *testing.T) {
-	ctx := Context{"num": 3.14, "notNum": "hello"}
-
-	f, ok := ctx.GetFloat("num")
-	if !ok || f != 3.14 {
-		t.Errorf("expected (3.14, true), got (%v, %v)", f, ok)
+	if b, ok := c.GetBool("str"); ok || b {
+		t.Fatalf("GetBool(str) = (%v, %v)", b, ok)
 	}
-
-	f, ok = ctx.GetFloat("notNum")
-	if ok || f != 0 {
-		t.Errorf("expected (0, false), got (%v, %v)", f, ok)
+	if s, ok := c.GetStringSlice("slice"); !ok || len(s) != 2 || s[0] != "a" {
+		t.Fatalf("GetStringSlice(slice) = (%v, %v)", s, ok)
 	}
-}
-
-func TestContextGetBool(t *testing.T) {
-	ctx := Context{"yes": true, "no": false, "notBool": "hello"}
-
-	b, ok := ctx.GetBool("yes")
-	if !ok || !b {
-		t.Errorf("expected (true, true), got (%v, %v)", b, ok)
-	}
-
-	b, ok = ctx.GetBool("no")
-	if !ok || b {
-		t.Errorf("expected (false, true), got (%v, %v)", b, ok)
-	}
-
-	b, ok = ctx.GetBool("notBool")
-	if ok || b {
-		t.Errorf("expected (false, false), got (%v, %v)", b, ok)
-	}
-}
-
-func TestContextGetStringSlice(t *testing.T) {
-	ctx := Context{"slice": []string{"a", "b", "c"}, "notSlice": "hello"}
-
-	s, ok := ctx.GetStringSlice("slice")
-	if !ok || len(s) != 3 || s[0] != "a" {
-		t.Errorf("expected ([a,b,c], true), got (%v, %v)", s, ok)
-	}
-
-	s, ok = ctx.GetStringSlice("notSlice")
-	if ok || s != nil {
-		t.Errorf("expected (nil, false), got (%v, %v)", s, ok)
-	}
-}
-
-func TestContextChaining(t *testing.T) {
-	ctx := make(Context).
-		Set("a", 1).
-		Set("b", 2).
-		Set("c", 3)
-
-	if len(ctx) != 3 {
-		t.Errorf("expected 3 keys, got %d", len(ctx))
+	if s, ok := c.GetStringSlice("str"); ok || s != nil {
+		t.Fatalf("GetStringSlice(str) = (%v, %v)", s, ok)
 	}
 }

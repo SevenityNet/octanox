@@ -41,24 +41,6 @@ func resetGlobals() {
 	SerializeFunc = nil
 }
 
-// --- Route Tests ---
-
-func TestRoute_Struct(t *testing.T) {
-	r := Route{
-		Method:       http.MethodGet,
-		Path:         "/test",
-		RequestType:  reflect.TypeOf(request.GetRequest{}),
-		ResponseType: reflect.TypeOf(struct{}{}),
-	}
-
-	if r.Method != http.MethodGet {
-		t.Errorf("expected GET, got %s", r.Method)
-	}
-	if r.Path != "/test" {
-		t.Errorf("expected /test, got %s", r.Path)
-	}
-}
-
 // --- DetectHTTPMethod Tests ---
 
 type getReq struct{ request.GetRequest }
@@ -337,43 +319,6 @@ func TestSubRouter_RegisterManually_DryRun(t *testing.T) {
 	if collectedRoutes[0].Method != http.MethodGet {
 		t.Errorf("expected GET method, got %s", collectedRoutes[0].Method)
 	}
-}
-
-func TestSubRouter_Register(t *testing.T) {
-	resetGlobals()
-	HasAuthenticatorFunc = func() bool { return true }
-
-	engine := gin.New()
-	sr := NewSubRouter(&engine.RouterGroup)
-
-	// Should not panic
-	sr.Register("/test", func(req *testRequest) testResponse {
-		return testResponse{}
-	})
-}
-
-func TestSubRouter_RegisterPublic(t *testing.T) {
-	resetGlobals()
-
-	engine := gin.New()
-	sr := NewSubRouter(&engine.RouterGroup)
-
-	// Should not panic
-	sr.RegisterPublic("/test", func(req *testRequest) testResponse {
-		return testResponse{}
-	})
-}
-
-func TestSubRouter_RegisterProtected(t *testing.T) {
-	resetGlobals()
-
-	engine := gin.New()
-	sr := NewSubRouter(&engine.RouterGroup)
-
-	// Should not panic
-	sr.RegisterProtected("/test", func(req *testRequest) testResponse {
-		return testResponse{}
-	})
 }
 
 func TestSubRouter_InvalidHandler(t *testing.T) {

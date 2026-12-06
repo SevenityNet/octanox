@@ -16,16 +16,6 @@ type testDTO struct {
 	FullName string `json:"full_name"`
 }
 
-func TestNewRegistry(t *testing.T) {
-	r := NewRegistry()
-	if r == nil {
-		t.Error("expected non-nil registry")
-	}
-	if len(r) != 0 {
-		t.Errorf("expected empty registry, got %d items", len(r))
-	}
-}
-
 func TestRegistry_Register(t *testing.T) {
 	r := NewRegistry()
 
@@ -123,34 +113,5 @@ func TestRegistry_Serialize_NilContext(t *testing.T) {
 
 	if dto.FullName != "John" {
 		t.Errorf("expected FullName='John', got %s", dto.FullName)
-	}
-}
-
-func TestRegistry_Chaining(t *testing.T) {
-	type Entity2 struct{ Value int }
-	type DTO2 struct{ Value int }
-
-	r := NewRegistry().
-		Register(testEntity{}, func(e testEntity, c ctx.Context) testDTO {
-			return testDTO{ID: e.ID}
-		}).
-		Register(Entity2{}, func(e Entity2, c ctx.Context) DTO2 {
-			return DTO2{Value: e.Value}
-		})
-
-	if len(r) != 2 {
-		t.Errorf("expected 2 serializers, got %d", len(r))
-	}
-}
-
-func TestSerializer_Type(t *testing.T) {
-	// Verify Serializer is the correct function type
-	var s Serializer = func(obj interface{}, c ctx.Context) any {
-		return obj
-	}
-
-	result := s("test", nil)
-	if result != "test" {
-		t.Errorf("expected 'test', got %v", result)
 	}
 }

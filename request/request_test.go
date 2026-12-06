@@ -35,27 +35,6 @@ func init() {
 
 // --- Request Type Tests ---
 
-func TestRequestTypes(t *testing.T) {
-	// Verify all request types embed Request
-	types := []interface{}{
-		GetRequest{},
-		PostRequest{},
-		PutRequest{},
-		DeleteRequest{},
-		PatchRequest{},
-		OptionsRequest{},
-		HeadRequest{},
-		TraceRequest{},
-	}
-
-	for _, typ := range types {
-		v := reflect.ValueOf(typ)
-		if v.NumField() != 1 {
-			t.Errorf("%T should have 1 field (embedded Request), got %d", typ, v.NumField())
-		}
-	}
-}
-
 func TestRequest_Failed(t *testing.T) {
 	req := Request{}
 

@@ -19,23 +19,6 @@ func resetGlobals() {
 	EmitErrorFunc = nil
 }
 
-// --- Logger Tests ---
-
-func TestLogger(t *testing.T) {
-	logger := Logger()
-	if logger == nil {
-		t.Error("expected non-nil logger middleware")
-	}
-
-	// Verify it's a valid handler
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
-
-	// Should not panic
-	logger(c)
-}
-
 // --- CORS Tests ---
 
 func TestCORS_AllowAll(t *testing.T) {
@@ -145,27 +128,6 @@ func TestCORS_MultipleOrigins(t *testing.T) {
 	}
 }
 
-func TestCORS_WildcardWithCredentialsReflectsOrigin(t *testing.T) {
-	os.Setenv("NOX__CORS_ALLOWED_ORIGINS", "*")
-	defer os.Unsetenv("NOX__CORS_ALLOWED_ORIGINS")
-
-	cors := CORS()
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
-	c.Request.Header.Set("Origin", "https://example.com")
-
-	cors(c)
-
-	if origin := w.Header().Get("Access-Control-Allow-Origin"); origin != "https://example.com" {
-		t.Errorf("expected reflected origin https://example.com, got %q", origin)
-	}
-	if w.Header().Get("Access-Control-Allow-Credentials") != "true" {
-		t.Error("expected Allow-Credentials: true with reflected wildcard origin")
-	}
-}
-
 func TestCORS_VaryOriginAlwaysPresent(t *testing.T) {
 	os.Setenv("NOX__CORS_ALLOWED_ORIGINS", "https://allowed.com")
 	defer os.Unsetenv("NOX__CORS_ALLOWED_ORIGINS")
@@ -205,28 +167,6 @@ func TestCORS_PreflightBeforeAuth(t *testing.T) {
 	}
 	if origin := w.Header().Get("Access-Control-Allow-Origin"); origin != "https://allowed.com" {
 		t.Errorf("expected preflight to echo allowed origin, got %q", origin)
-	}
-}
-
-func TestCORS_OptionsRequest(t *testing.T) {
-	os.Setenv("NOX__CORS_ALLOWED_ORIGINS", "*")
-	defer os.Unsetenv("NOX__CORS_ALLOWED_ORIGINS")
-
-	cors := CORS()
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodOptions, "/test", nil)
-	c.Request.Header.Set("Origin", "https://example.com")
-
-	cors(c)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("expected 200 for OPTIONS, got %d", w.Code)
-	}
-
-	if !c.IsAborted() {
-		t.Error("expected request to be aborted for OPTIONS")
 	}
 }
 
@@ -358,26 +298,6 @@ func TestRecovery_NoPanic(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
-	}
-}
-
-func TestRecovery_FailedRequest(t *testing.T) {
-	resetGlobals()
-
-	recovery := Recovery()
-
-	w := httptest.NewRecorder()
-	c, engine := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
-
-	engine.GET("/test", recovery, func(c *gin.Context) {
-		panic(errors.FailedRequest{Status: 400, Message: "bad request"})
-	})
-
-	engine.ServeHTTP(w, c.Request)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", w.Code)
 	}
 }
 

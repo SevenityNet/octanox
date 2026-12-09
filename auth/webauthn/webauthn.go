@@ -60,6 +60,7 @@ type CredentialRecord struct {
 	CredentialIDHash string
 	EncryptedData    string
 	SignCount        uint32
+	Algorithm        int
 	Disabled         bool
 }
 
@@ -291,6 +292,7 @@ func (s *Service) FinishRegistration(ctx context.Context, state, requestSubject 
 		CredentialIDHash: credIDHash,
 		EncryptedData:    encData,
 		SignCount:        cred.Authenticator.SignCount,
+		Algorithm:        parseCOSEAlgorithm(cred.PublicKey),
 		Disabled:         false,
 	}
 	if err := s.cfg.Store.CreateCredential(ctx, rec); err != nil {
@@ -669,6 +671,27 @@ func formatUUIDBytes(b []byte) string {
 	buf[23] = '-'
 	hex.Encode(buf[24:36], b[10:16])
 	return string(buf[:])
+}
+
+func parseCOSEAlgorithm(pubKey []byte) int {
+	parsed, err := webauthncose.ParsePublicKey(pubKey)
+	if err != nil {
+		return 0
+	}
+	switch k := parsed.(type) {
+	case webauthncose.EC2PublicKeyData:
+		return int(k.Algorithm)
+	case webauthncose.RSAPublicKeyData:
+		return int(k.Algorithm)
+	case webauthncose.OKPPublicKeyData:
+		return int(k.Algorithm)
+	case webauthncose.AKPPublicKeyData:
+		return int(k.Algorithm)
+	case webauthncose.PublicKeyData:
+		return int(k.Algorithm)
+	default:
+		return 0
+	}
 }
 
 func randomHex(nBytes int) (string, error) {

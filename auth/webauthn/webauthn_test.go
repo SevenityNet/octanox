@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	"github.com/sevenitynet/octanox/auth"
 )
 
@@ -310,6 +311,9 @@ func TestRegistration_OptionsHijackDuplicateAndHandleLimit(t *testing.T) {
 	}
 	if !box.IsEncrypted(rec.EncryptedData) || rec.CredentialIDHash != HashCredentialID(va.credID) {
 		t.Fatalf("unexpected saved credential record: %+v", rec)
+	}
+	if rec.Algorithm != int(webauthncose.AlgES256) {
+		t.Fatalf("expected Algorithm=%d (ES256), got %d", webauthncose.AlgES256, rec.Algorithm)
 	}
 
 	// Duplicate credential ID registration must be rejected (insert-only).

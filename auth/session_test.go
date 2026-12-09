@@ -541,3 +541,139 @@ func TestMemoryStateStore_LazyExpiryAndBoundedSize(t *testing.T) {
 		t.Fatalf("expected live k3=v3, got %q", val)
 	}
 }
+
+func TestSessionManager_SigningAlgAndDualAlgTransition(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	for _, bad := range []SessionConfig{
+		{AccessSecret: testAccessSecret, SigningAlg: "none"},
+		{AccessSecret: testAccessSecret, SigningAlg: "RS256"},
+		{AccessSecret: testAccessSecret, SigningAlg: AlgHS512, VerifySigningAlgs: []string{"none"}},
+		{AccessSecret: testAccessSecret, SigningAlg: AlgHS512, VerifySigningAlgs: []string{""}},
+		{AccessSecret: testAccessSecret, SigningAlg: AlgHS512, VerifySigningAlgs: []string{"RS256"}},
+	} {
+		if _, err := NewSessionManager(bad); err == nil {
+			t.Fatalf("expected NewSessionManager to reject %+v", bad)
+		}
+	}
+
+	smStrict, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		SigningAlg:   AlgHS512,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager HS512: %v", err)
+	}
+	pair512, err := smStrict.Issue(context.Background(), IssueParams{Subject: "u-512"})
+	if err != nil {
+		t.Fatalf("Issue HS512: %v", err)
+	}
+	parsedUnverified, _, err := jwt.NewParser().ParseUnverified(pair512.AccessToken, jwt.MapClaims{})
+	if err != nil || parsedUnverified.Method.Alg() != AlgHS512 {
+		t.Fatalf("expected HS512 header alg, got %v err=%v", parsedUnverified.Method, err)
+	}
+	if p, err := smStrict.ParseAccessToken(pair512.AccessToken); err != nil || p.Subject != "u-512" {
+		t.Fatalf("expected HS512 token to verify, got p=%+v err=%v", p, err)
+	}
+
+	smLegacy, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager default: %v", err)
+	}
+	pair256, err := smLegacy.Issue(context.Background(), IssueParams{Subject: "u-256"})
+	if err != nil {
+		t.Fatalf("Issue HS256: %v", err)
+	}
+	noneTok, err := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{
+		"iss": sessionJWTIssuer,
+		"aud": sessionJWTAudience,
+		"sub": "u-none",
+		"exp": now.Add(time.Hour).Unix(),
+	}).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatalf("sign none: %v", err)
+	}
+	if _, err := smStrict.ParseAccessToken(pair256.AccessToken); err == nil {
+		t.Fatal("expected HS512-only SessionManager to reject HS256 token")
+	}
+	if _, err := smStrict.ParseAccessToken(noneTok); err == nil {
+		t.Fatal("expected HS512-only SessionManager to reject alg=none token")
+	}
+
+	// Dual-alg transition: sign with HS512 while accepting both HS512 and legacy HS256.
+	smTransition, err := NewSessionManager(SessionConfig{
+		AccessSecret:      testAccessSecret,
+		SigningAlg:        AlgHS512,
+		VerifySigningAlgs: []string{AlgHS512, AlgHS256},
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager transition: %v", err)
+	}
+	if p, err := smTransition.ParseAccessToken(pair512.AccessToken); err != nil || p.Subject != "u-512" {
+		t.Fatalf("expected transition manager to verify HS512, got p=%+v err=%v", p, err)
+	}
+	if p, err := smTransition.ParseAccessToken(pair256.AccessToken); err != nil || p.Subject != "u-256" {
+		t.Fatalf("expected transition manager to verify legacy HS256, got p=%+v err=%v", p, err)
+	}
+	hs384Tok, _ := jwt.NewWithClaims(jwt.SigningMethodHS384, jwt.MapClaims{
+		"iss": sessionJWTIssuer,
+		"aud": sessionJWTAudience,
+		"sub": "u-384",
+		"exp": now.Add(time.Hour).Unix(),
+	}).SignedString(testAccessSecret)
+	if _, err := smTransition.ParseAccessToken(hs384Tok); err == nil {
+		t.Fatal("expected transition manager to reject unpermitted HS384 token")
+	}
+	if _, err := smTransition.ParseAccessToken(noneTok); err == nil {
+		t.Fatal("expected transition manager to reject alg=none token")
+	}
+
+	// Standalone BearerAuthenticator and OAuth2BearerAuthenticator support SetSigningAlg and fail closed on invalid algs.
+	u := &mockUser{id: uuid.New()}
+	bearer := NewBearerAuthenticator(newMockUserProvider(), string(testAccessSecret)).SetSigningAlg(AlgHS512, AlgHS256)
+	bTok, err := bearer.createToken(u)
+	if err != nil {
+		t.Fatalf("bearer createToken HS512: %v", err)
+	}
+	if got := bearer.extractToken(bTok); got == nil || *got != u.id {
+		t.Fatalf("bearer extractToken HS512 failed: %v", got)
+	}
+	legacyBearerTok, _ := NewBearerAuthenticator(newMockUserProvider(), string(testAccessSecret)).createToken(u)
+	if got := bearer.extractToken(legacyBearerTok); got == nil || *got != u.id {
+		t.Fatalf("bearer transition extractToken HS256 failed: %v", got)
+	}
+	bearerBad := NewBearerAuthenticator(newMockUserProvider(), string(testAccessSecret)).SetSigningAlg("none")
+	if _, err := bearerBad.createToken(u); err == nil {
+		t.Fatal("expected BearerAuthenticator with invalid alg to fail closed on createToken")
+	}
+	if got := bearerBad.extractToken(legacyBearerTok); got != nil {
+		t.Fatal("expected BearerAuthenticator with invalid alg to fail closed on extractToken")
+	}
+
+	oauth := NewOAuth2BearerAuthenticator(OAuth2Config{
+		Provider: &mockOAuth2Provider{user: u},
+		Secret:   string(testAccessSecret),
+	}).SetSigningAlg(AlgHS512, AlgHS256)
+	oTok, err := oauth.createToken(context.Background(), u, nil)
+	if err != nil {
+		t.Fatalf("oauth createToken HS512: %v", err)
+	}
+	if got, _ := oauth.extractToken(oTok); got == nil || *got != u.id {
+		t.Fatalf("oauth extractToken HS512 failed: %v", got)
+	}
+	oauthBad := NewOAuth2BearerAuthenticator(OAuth2Config{
+		Provider: &mockOAuth2Provider{user: u},
+		Secret:   string(testAccessSecret),
+	}).SetSigningAlg("RS256")
+	if _, err := oauthBad.createToken(context.Background(), u, nil); err == nil {
+		t.Fatal("expected OAuth2BearerAuthenticator with invalid alg to fail closed on createToken")
+	}
+	if got, _ := oauthBad.extractToken(legacyBearerTok); got != nil {
+		t.Fatal("expected OAuth2BearerAuthenticator with invalid alg to fail closed on extractToken")
+	}
+}

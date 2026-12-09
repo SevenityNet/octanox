@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -27,6 +28,9 @@ type OAuth2BearerAuthenticator struct {
 	validateIDToken bool
 	oidcIssuer      string
 	oidcCache       *oidcCache
+	allowedOIDCAlgs []string
+	signingAlg      string
+	verifyAlgs      []string
 	// Cookie-based auth settings
 	useCookies   bool
 	cookieName   string
@@ -319,7 +323,7 @@ func (a *OAuth2BearerAuthenticator) callback(c *gin.Context) {
 	if a.validateIDToken {
 		if raw := token.Extra("id_token"); raw != nil {
 			idToken, _ := raw.(string)
-			claims, err := validateIDTokenWithIssuerCached(c.Request.Context(), boundedHTTPClient(a.httpClient, a.httpTimeout), a.oidcCache, idToken, a.oidcIssuer, a.config.ClientID, expectedNonce)
+			claims, err := validateIDTokenWithIssuerCached(c.Request.Context(), boundedHTTPClient(a.httpClient, a.httpTimeout), a.oidcCache, idToken, a.oidcIssuer, a.config.ClientID, expectedNonce, a.allowedOIDCAlgs)
 			if err != nil {
 				c.Redirect(302, a.loginSuccessRedirect+"?error="+url.QueryEscape("invalid_id_token")+"&error_description="+url.QueryEscape("Invalid ID token"))
 				return
@@ -418,6 +422,19 @@ func (a *OAuth2BearerAuthenticator) EnableOIDCValidation(issuer string) *OAuth2B
 	return a
 }
 
+// SetAllowedOIDCAlgs pins the JWS algorithms accepted for OIDC ID tokens; empty restores the default asymmetric set.
+func (a *OAuth2BearerAuthenticator) SetAllowedOIDCAlgs(algs []string) *OAuth2BearerAuthenticator {
+	a.allowedOIDCAlgs = slices.Clone(algs)
+	return a
+}
+
+// SetSigningAlg configures the symmetric HMAC algorithm for signing and optional transition verification algorithms.
+func (a *OAuth2BearerAuthenticator) SetSigningAlg(alg string, verifyAlgs ...string) *OAuth2BearerAuthenticator {
+	a.signingAlg = alg
+	a.verifyAlgs = slices.Clone(verifyAlgs)
+	return a
+}
+
 // EnableCookieAuth enables HttpOnly cookie-based auth (instead of passing the JWT in the redirect URL).
 func (a *OAuth2BearerAuthenticator) EnableCookieAuth(cookieName, cookieDomain string, secure bool) *OAuth2BearerAuthenticator {
 	a.useCookies = true
@@ -490,15 +507,26 @@ func (a *OAuth2BearerAuthenticator) createToken(ctx context.Context, user model.
 	claims["nbf"] = currTime
 	claims["jti"] = uuid.New().String()
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	method, err := resolveHMACMethod(a.signingAlg)
+	if err != nil {
+		return "", err
+	}
+	if _, err := resolveHMACVerifyAlgs(a.signingAlg, a.verifyAlgs); err != nil {
+		return "", err
+	}
+	token := jwt.NewWithClaims(method, claims)
 	return token.SignedString(a.secret)
 }
 
 func (a *OAuth2BearerAuthenticator) extractToken(tokenString string) (*uuid.UUID, map[string]any) {
+	validAlgs, err := resolveHMACVerifyAlgs(a.signingAlg, a.verifyAlgs)
+	if err != nil {
+		return nil, nil
+	}
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 		return a.secret, nil
 	},
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithValidMethods(validAlgs),
 		jwt.WithIssuer(sessionJWTIssuer),
 		jwt.WithAudience(sessionJWTAudience),
 		jwt.WithExpirationRequired(),

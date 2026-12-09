@@ -70,8 +70,50 @@ type SessionStore interface {
 	UpdateAuthTime(ctx context.Context, sessionID string, authTime time.Time, amr []string) error
 }
 
+const (
+	AlgHS256 = "HS256"
+	AlgHS384 = "HS384"
+	AlgHS512 = "HS512"
+)
+
+func resolveHMACMethod(alg string) (jwt.SigningMethod, error) {
+	switch alg {
+	case "", AlgHS256:
+		return jwt.SigningMethodHS256, nil
+	case AlgHS384:
+		return jwt.SigningMethodHS384, nil
+	case AlgHS512:
+		return jwt.SigningMethodHS512, nil
+	default:
+		return nil, fmt.Errorf("auth: unsupported symmetric JWT signing algorithm %q", alg)
+	}
+}
+
+func resolveHMACVerifyAlgs(signAlg string, verifyAlgs []string) ([]string, error) {
+	signMethod, err := resolveHMACMethod(signAlg)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{signMethod.Alg()}
+	for _, alg := range verifyAlgs {
+		if alg == "" {
+			return nil, errors.New("auth: empty algorithm in verify signing algorithms")
+		}
+		m, err := resolveHMACMethod(alg)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(out, m.Alg()) {
+			out = append(out, m.Alg())
+		}
+	}
+	return out, nil
+}
+
 type SessionConfig struct {
 	AccessSecret       []byte
+	SigningAlg         string
+	VerifySigningAlgs  []string
 	Issuer             string
 	Audience           string
 	AccessTTL          time.Duration
@@ -116,16 +158,28 @@ type TokenPair struct {
 }
 
 type SessionManager struct {
-	cfg SessionConfig
+	cfg           SessionConfig
+	signingMethod jwt.SigningMethod
+	verifyAlgs    []string
 }
 
 func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 	if len(cfg.AccessSecret) < 32 {
 		return nil, fmt.Errorf("auth: access secret must be at least 32 bytes, got %d", len(cfg.AccessSecret))
 	}
+	signingMethod, err := resolveHMACMethod(cfg.SigningAlg)
+	if err != nil {
+		return nil, err
+	}
+	verifyAlgs, err := resolveHMACVerifyAlgs(cfg.SigningAlg, cfg.VerifySigningAlgs)
+	if err != nil {
+		return nil, err
+	}
 	secret := make([]byte, len(cfg.AccessSecret))
 	copy(secret, cfg.AccessSecret)
 	cfg.AccessSecret = secret
+	cfg.SigningAlg = signingMethod.Alg()
+	cfg.VerifySigningAlgs = slices.Clone(verifyAlgs)
 
 	if cfg.Issuer == "" {
 		cfg.Issuer = sessionJWTIssuer
@@ -151,7 +205,11 @@ func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &SessionManager{cfg: cfg}, nil
+	return &SessionManager{
+		cfg:           cfg,
+		signingMethod: signingMethod,
+		verifyAlgs:    verifyAlgs,
+	}, nil
 }
 
 func GenerateOpaqueToken() (string, error) {
@@ -454,7 +512,7 @@ func (sm *SessionManager) mintAccessToken(now time.Time, ttl time.Duration, sess
 	if len(roles) > 0 {
 		claims["roles"] = slices.Clone(roles)
 	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tok := jwt.NewWithClaims(sm.signingMethod, claims)
 	return tok.SignedString(sm.cfg.AccessSecret)
 }
 
@@ -465,7 +523,7 @@ func (sm *SessionManager) ParseAccessToken(tokenStr string) (*Principal, error) 
 	token, err := jwt.Parse(tokenStr, func(_ *jwt.Token) (any, error) {
 		return sm.cfg.AccessSecret, nil
 	},
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithValidMethods(sm.verifyAlgs),
 		jwt.WithIssuer(sm.cfg.Issuer),
 		jwt.WithAudience(sm.cfg.Audience),
 		jwt.WithExpirationRequired(),

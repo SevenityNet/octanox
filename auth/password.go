@@ -219,8 +219,9 @@ func (h *PasswordHasher) Verify(password, storedHash string) (needsRehash bool, 
 		return rehash, nil
 	}
 	if isBcryptHash(storedHash) {
-		// Return ErrInvalidCredentials for >72B passwords so callers cannot probe whether an account still uses bcrypt.
+		// Spend matching bcrypt work even for >72B inputs so callers cannot distinguish legacy bcrypt accounts by timing.
 		if len(password) > MaxPasswordBytes {
+			_ = bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password[:MaxPasswordBytes]))
 			return false, ErrInvalidCredentials
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)); err != nil {

@@ -1,8 +1,10 @@
 # Octanox
 
-A lightweight, opinionated Go web framework built on top of [Gin](https://github.com/gin-gonic/gin). Octanox provides a structured approach to building REST APIs with automatic request parsing, authentication, serialization, and TypeScript client code generation.
+A lightweight, opinionated Go web framework and modular authentication stack built on top of [Gin](https://github.com/gin-gonic/gin). Octanox provides structured REST APIs (request parsing, serialization, lifecycle hooks, graceful shutdown, TypeScript client code generation) alongside a unified, modular authentication and OIDC stack.
 
 ## Installation
+
+Requires Go 1.27+.
 
 ```bash
 go get github.com/sevenitynet/octanox
@@ -16,51 +18,53 @@ package main
 import "github.com/sevenitynet/octanox"
 
 type HelloRequest struct {
-    octanox.GetRequest
-    Name string `query:"name"`
+	octanox.GetRequest
+	Name string `query:"name"`
 }
 
 type HelloResponse struct {
-    Message string `json:"message"`
+	Message string `json:"message"`
 }
 
 func main() {
-    app := octanox.New()
+	app := octanox.New()
 
-    app.RegisterPublic("/hello", func(req *HelloRequest) HelloResponse {
-        return HelloResponse{Message: "Hello, " + req.Name}
-    })
+	app.RegisterPublic("/hello", func(req *HelloRequest) HelloResponse {
+		return HelloResponse{Message: "Hello, " + req.Name}
+	})
 
-    app.Run()
+	app.Run()
 }
 ```
 
 ## Features
 
-- **Automatic Request Parsing**: Define request structs with tags for path params, query params, headers, and JSON body
-- **Built-in Authentication**: Support for Bearer JWT, Basic Auth, API Key, and OAuth2/OIDC
-- **Response Serialization**: Register custom serializers to transform responses
-- **TypeScript Code Generation**: Automatically generate TypeScript client code for your API
-- **Lifecycle Hooks**: Hook into init, before_start, start, shutdown, and after_shutdown events
-- **Graceful Shutdown**: SIGTERM/SIGINT handling with configurable HTTP drain timeout
-- **Pluggable OAuth2 State Store**: Interface-based state storage for multi-instance deployments
+- **Automatic Request Parsing**: Struct tags for path params, query params, headers, JSON body, and authenticated users
+- **Unified Modular Auth Stack**: Pick only the authentication building blocks your app needs (sessions, login pipeline, passwords, TOTP, WebAuthn/Passkeys, social OAuth2, OIDC RP, OIDC provider, device/handoff flow, API keys, client credentials)
+- **Post-Quantum Ready Cryptography**: `ML-DSA-65` OIDC signing and verification (FIPS 204), `ML-DSA`-first WebAuthn credential parameters, Argon2id password hashing with transparent bcrypt migration, AES-256-GCM `SecretBox` with key rotation, configurable `HS256`/`HS384`/`HS512` JWTs with zero-downtime dual-algorithm transitions
+- **Response Serialization**: Register custom serializers to transform domain models into DTOs
+- **TypeScript Code Generation**: Generate a typed TypeScript API client from registered routes
+- **Lifecycle Hooks & Graceful Shutdown**: Two-phase SIGTERM/SIGINT shutdown with configurable HTTP drain and streaming-safe body idle timeouts
 
 ## Package Structure
 
-Octanox is organized into focused subpackages:
-
 | Package | Description |
 |---------|-------------|
-| `octanox` | Core framework - Instance, routing, authentication builder |
-| `octanox/auth` | Authentication implementations (Bearer, Basic, API Key, OAuth2) |
+| `octanox` | Core framework: `Instance`, routing, authentication builder, timeouts, graceful shutdown |
+| `octanox/auth` | Core auth: `Principal`, `SessionManager`, `ChainAuthenticator`, `Pipeline` + MFA policy, `PasswordHasher` (Argon2id/bcrypt), `SecretBox`, `RateLimiter`, `AuditSink`, `AuthError`, `OriginGuard`, OAuth2/OIDC RP client, Bearer/Basic/API-key/ClientCredentials authenticators |
+| `octanox/auth/totp` | TOTP enrollment, replay-guarded verification, and hashed single-use backup codes |
+| `octanox/auth/webauthn` | Passkey / WebAuthn registration, login, 2FA proof ceremonies, PQC-first COSE parameters, and COSE algorithm tracking |
+| `octanox/auth/social` | External OAuth2 social login/account-linking with PKCE S256, state cookie binding, safe redirects, and `DiscordPreset` |
+| `octanox/auth/device` | Device pull approval and desktop/native one-time handoff flows with freshness checks |
+| `octanox/auth/oidcserver` | OIDC Authorization Server (discovery, JWKS, authorize/consent, PKCE S256, token exchange, userinfo, `RS256`/`ES384`/`ML-DSA-65` key rotation) |
 | `octanox/ctx` | Context type for passing data through serializers |
-| `octanox/model` | User interface definition |
-| `octanox/request` | Request types (GetRequest, PostRequest, etc.) |
-| `octanox/router` | SubRouter for route grouping |
-| `octanox/middleware` | CORS, Logger, Recovery middleware |
+| `octanox/model` | `User` interface definition |
+| `octanox/request` | Request marker types (`GetRequest`, `PostRequest`, etc.) |
+| `octanox/router` | `SubRouter` for route grouping |
+| `octanox/middleware` | CORS (with release-mode wildcard+credentials guard), Logger, Recovery, `ScrubHeaders`, body idle deadline |
 | `octanox/serialize` | Serializer registry |
 | `octanox/codegen` | TypeScript client code generation |
-| `octanox/errors` | Error handling utilities |
+| `octanox/errors` | Error handling utilities (`FailedRequest`) |
 | `octanox/hook` | Lifecycle hook constants |
 
 ## Request Handling
@@ -69,12 +73,12 @@ Define request structs with tags to automatically parse incoming requests:
 
 ```go
 type CreateUserRequest struct {
-    octanox.PostRequest
-    User   octanox.User  `user:"true"`              // Authenticated user (required)
-    ID     string        `path:"id"`                 // URL path parameter
-    Filter string        `query:"filter"`            // Query parameter
-    Token  string        `header:"X-Token"`          // Header value
-    Body   *CreateUserBody `body:"true"`             // JSON body
+	octanox.PostRequest
+	User   octanox.User    `user:"true"`     // Authenticated user (required)
+	ID     string          `path:"id"`       // URL path parameter
+	Filter string          `query:"filter"`  // Query parameter
+	Token  string          `header:"X-Token"`
+	Body   *CreateUserBody `body:"true"`     // JSON body
 }
 ```
 
@@ -91,47 +95,93 @@ type CreateUserRequest struct {
 | `gin:"true"` | Inject raw `*gin.Context` |
 | `optional:"true"` | Mark query/header as optional |
 
-## Authentication
+## Modular Authentication Stack
 
-### Bearer JWT
+Every auth feature is opt-in and configured in Go code (no forced environment variables). Apps can use either Octanox's `Instance.Authenticate(...)` routing or plain Gin routers with `auth.SessionManager` and leaf packages directly.
+
+### Sessions & Access JWTs (`octanox/auth`)
+
+`SessionManager` issues short-lived HMAC access JWTs paired with 256-bit random opaque refresh tokens (your `SessionStore` owns hashing and rotation storage).
 
 ```go
-app := octanox.New()
-
-app.Authenticate(&myUserProvider{}).Bearer("jwt-secret", "/auth")
+sm, err := auth.NewSessionManager(auth.SessionConfig{
+	AccessSecret:      accessSecret, // >= 32 bytes
+	Issuer:            "my-app",
+	Audience:          "my-app",
+	SigningAlg:        auth.AlgHS512,                             // AlgHS256 (default), AlgHS384, AlgHS512
+	VerifySigningAlgs: []string{auth.AlgHS512, auth.AlgHS256},    // optional zero-downtime transition list
+	AccessTTL:         time.Hour,
+	RefreshTTL:        30 * 24 * time.Hour,
+	Store:             mySessionStore,
+	Allowlist:         myJTIAllowlist, // optional immediate access-token revocation
+	Audit:             myAuditSink,
+})
 ```
 
-### OAuth2/OIDC
+Protect Gin or Octanox routes with `ChainAuthenticator`, `SessionManager.Middleware`, `RequireAuth`, `RequireRoles`, `RequireSessionTypes`, `RequireFresh`, and `OriginGuard` (CSRF protection for cookie-authenticated endpoints).
+
+### Password Hashing (`octanox/auth`)
+
+`PasswordHasher` defaults to **Argon2id** (`m=65536` KiB, `t=2`, `p=1`, 16-byte salt, 32-byte key, up to 1024-byte passwords) and transparently verifies legacy bcrypt hashes with `needsRehash = true` so accounts upgrade automatically on next login:
+
+```go
+hasher := auth.DefaultPasswordHasher() // Argon2id by default; or auth.NewPasswordHasher(cfg)
+
+hash, err := hasher.Hash(password)
+needsRehash, err := hasher.Verify(password, storedHash)
+if err == nil && needsRehash {
+	// Rehash with hasher.Hash(password) and persist conditionally
+}
+```
+
+Empty `storedHash` runs a timing-equalized decoy work factor matching the configured Argon2id parameters or bcrypt cost. Legacy `HashPassword` / `VerifyPassword` helpers remain available for bcrypt callers.
+
+### OAuth2 / OIDC Relying Party (`octanox/auth`)
 
 ```go
 app.Authenticate(&myOAuth2Provider{}).
-    BearerOAuth2(
-        oauth2Endpoint,
-        []string{"openid", "profile"},
-        clientID,
-        clientSecret,
-        "https://myapp.com",
-        "/dashboard",
-        "jwt-secret",
-        "/auth",
-    ).
-    EnableOIDCValidation("https://issuer.example.com").
-    EnableCookieAuth("session", ".myapp.com", true)
+	BearerOAuth2(
+		oauth2Endpoint,
+		[]string{"openid", "profile"},
+		clientID,
+		clientSecret,
+		"https://myapp.com",
+		"/dashboard",
+		jwtSecret,
+		"/auth",
+	).
+	EnableOIDCValidation("https://issuer.example.com").
+	SetAllowedOIDCAlgs([]string{auth.SigningMethodMLDSA65.Alg()}). // pin expected ID-token alg(s)
+	SetSigningAlg(auth.AlgHS512, auth.AlgHS256).                   // app-chosen session JWT alg + transition
+	SetSessionManager(sm).                                         // optional shared SessionManager
+	EnableStateCookie().                                           // HttpOnly login-CSRF state binding
+	EnableCookieAuth("session", ".myapp.com", true)
 ```
 
-`EnableStateCookie()` binds each OAuth state to an HttpOnly login-initiation cookie, so the callback only completes in the browser that started the login (login CSRF protection). With OIDC validation enabled, a provider that also implements `auth.OAuth2IDTokenUserProvider` receives the validated ID-token claims (e.g. `sub`) through `ProvideForLoginWithIDToken` instead of `ProvideForLogin`.
+- `EnableOIDCValidation(issuer)` verifies ID-token signatures against JWKS (`RS256/384/512`, `PS256/384/512`, `ES256/384/512`, `ML-DSA-44/65/87`), `iss`, `aud`, `exp`, and fails closed when the nonce is missing.
+- `SetAllowedOIDCAlgs(algs)` narrows accepted ID-token signing algorithms (e.g. pinning `ML-DSA-65` to block downgrade attacks against multi-key JWKS).
+- Implementing `auth.OAuth2IDTokenUserProvider` (`ProvideForLoginWithIDToken`) passes validated ID-token claims (including `sub`) to your provider so it can cross-check `/userinfo` or `/users/@me` before account lookup/upsert.
 
-### Basic Auth
+### Login Pipeline & MFA Policy (`octanox/auth`)
 
-```go
-app.Authenticate(&myUserProvider{}).Basic()
-```
+`Pipeline` orchestrates primary authentication + MFA (supporting both pending-MFA tokens and inline second factors) with per-method MFA policy:
 
-### API Key
+- Passkeys (with User Verification) and OIDC RP logins satisfy MFA by default.
+- Social OAuth2 providers require MFA by default unless explicitly opted in via `MFAPolicy.SkipProviders`.
+- Rate limiting is enforced before credential verification when MFA verifiers are configured.
 
-```go
-app.Authenticate(&myUserProvider{}).ApiKey()
-```
+### TOTP, WebAuthn/Passkeys, Social, Device, and OIDC Server
+
+- **`octanox/auth/totp`**: Enrollment, verification with single-use replay guard (`ReplayGuard`), and `bch:v1:` hashed backup codes.
+- **`octanox/auth/webauthn`**: Registration, discoverable login, and 2FA proof ceremonies, `PQCCredentialParameters()` (preferring `ML-DSA-65`/`87`/`44` then `ES384`/`ES512` before classical fallbacks), raw 16-byte or legacy user handles, and `CredentialRecord.Algorithm` COSE tracking.
+- **`octanox/auth/social`**: Generic OAuth2 social login & account linking (PKCE S256, state cookie binding, `ValidateSafeRedirect`) plus `DiscordPreset`.
+- **`octanox/auth/device`**: Device pull flow (with dedicated poll rate-limit budget) and native/desktop one-time handoff codes with `MaxAuthTime` freshness checks.
+- **`octanox/auth/oidcserver`**: Embeddable OIDC Authorization Server with discovery, JWKS, PKCE S256 (with RFC 9700 downgrade rejection), scope preservation, `RS256` / `ES384` / `ML-DSA-65` signing keys, `SecretBox`-encrypted private key storage with `kid` AAD, and automated key rotation.
+
+### Encryption at Rest (`SecretBox`) & Credentials (`octanox/auth`)
+
+- **`SecretBox`**: AES-256-GCM encryption with versioned prefixes (`enc:`, `fenc:`, `oidc:v1:`), optional AAD, and decrypt-only keyring rotation (`previousKeys`).
+- **Machine / API Auth**: `APITokenAuthenticator`, `ClientCredentialsAuthenticator` (with `sha512:` secret hashing), plus `BasicAuthenticator`, `BearerAuthenticator` (supports `SetSigningAlg`), and `ApiKeyAuthenticator`.
 
 ## Serialization
 
@@ -139,10 +189,10 @@ Register serializers to transform database entities into DTOs:
 
 ```go
 app.RegisterSerializer(db.User{}, func(u db.User, ctx octanox.Context) UserDTO {
-    return UserDTO{
-        ID:   u.ID,
-        Name: u.Name,
-    }
+	return UserDTO{
+		ID:   u.ID,
+		Name: u.Name,
+	}
 })
 ```
 
@@ -150,136 +200,88 @@ app.RegisterSerializer(db.User{}, func(u db.User, ctx octanox.Context) UserDTO {
 
 ```go
 app.Hook(hook.Hook_Init, func(i *octanox.Instance) {
-    // Called when framework initializes
+	// Called when framework initializes
 })
 
 app.Hook(hook.Hook_BeforeStart, func(i *octanox.Instance) {
-    // Called before server starts (register routes here)
+	// Called before server starts (register routes here)
 })
 
 app.Hook(hook.Hook_Start, func(i *octanox.Instance) {
-    // Called when server starts
+	// Called when server starts
 })
 
 app.Hook(hook.Hook_Shutdown, func(i *octanox.Instance) {
-    // Called on SIGTERM/SIGINT, before HTTP drain (stop schedulers here)
+	// Called on SIGTERM/SIGINT, before HTTP drain (stop schedulers here)
 })
 
 app.Hook(hook.Hook_AfterShutdown, func(i *octanox.Instance) {
-    // Called after HTTP server has drained (close DB, flush telemetry here)
+	// Called after HTTP server has drained (close DB, flush telemetry here)
 })
 ```
 
-## Graceful Shutdown
+## Graceful Shutdown & Timeouts
 
-Octanox handles `SIGTERM` and `SIGINT` signals automatically with a two-phase shutdown:
-
-1. **`Hook_Shutdown`** fires — stop background work (schedulers, workers)
-2. **HTTP drain** — in-flight requests complete within the timeout
-3. **`Hook_AfterShutdown`** fires — close database connections, flush telemetry
-
-The default drain timeout is 30 seconds. Configure it via:
+Octanox handles `SIGTERM` and `SIGINT` with a two-phase shutdown (`Hook_Shutdown` -> HTTP drain -> `Hook_AfterShutdown`, default drain 30s) and sets streaming-safe HTTP timeouts (no whole-request read/write timeout, so SSE and long streams are never cut off):
 
 ```go
 app.SetShutdownTimeout(60 * time.Second)
-```
-
-Or via environment variable:
-
-```bash
-NOX__SHUTDOWN_TIMEOUT=60  # seconds
-```
-
-When both are given, the environment variable wins so an operator can retune a deployment without a rebuild.
-
-## Connection and Body Timeouts
-
-Octanox sets a header read timeout and a keep-alive idle timeout on the HTTP server, and bounds every request body with an idle deadline that renews while data arrives, clears once the body is fully read (long streaming handlers keep their context), and shrinks to a short drain grace when a handler never finished reading. There is deliberately no whole-request read or write timeout, because those cancel long-lived streams. Configure them the same way as the drain timeout, environment winning over code:
-
-```go
 app.SetReadHeaderTimeout(30 * time.Second)
 app.SetIdleTimeout(120 * time.Second)
 app.SetBodyIdleTimeout(60 * time.Second)
 app.SetBodyDrainGrace(2 * time.Second)
 ```
 
+When both code and environment variables are set, environment variables win so operators can retune without rebuilding.
+
 ## OAuth2 State Store
 
-By default, OAuth2 state (CSRF tokens, PKCE verifiers, nonces) is stored in memory. For multi-instance deployments, plug in an external store:
+By default, OAuth2/social/WebAuthn/OIDC state is stored in an in-memory `MemoryStateStore` with lazy expiry. For multi-instance deployments, plug in an external store implementing `OAuthStateStore`:
 
 ```go
-import "github.com/sevenitynet/octanox/auth"
-
-// Using FuncStateStore adapter with Redis
 store := auth.NewFuncStateStore(
-    func(ctx context.Context, key, value string, ttl time.Duration) error {
-        return redisClient.Set(ctx, key, value, ttl).Err()
-    },
-    func(ctx context.Context, key string) (string, error) {
-        val, err := redisClient.GetDel(ctx, key).Result()
-        if errors.Is(err, redis.Nil) { return "", nil }
-        return val, err
-    },
+	func(ctx context.Context, key, value string, ttl time.Duration) error {
+		return redisClient.Set(ctx, key, value, ttl).Err()
+	},
+	func(ctx context.Context, key string) (string, error) {
+		val, err := redisClient.GetDel(ctx, key).Result()
+		if errors.Is(err, redis.Nil) {
+			return "", nil
+		}
+		return val, err
+	},
 )
-
-app.Authenticate(&myProvider{}).
-    BearerOAuth2(...).
-    SetStateStore(store)
 ```
 
-The `OAuthStateStore` interface requires only two methods:
-
-```go
-type OAuthStateStore interface {
-    Set(ctx context.Context, key, value string, ttl time.Duration) error
-    Pop(ctx context.Context, key string) (string, error)
-}
-```
-
-## Error Handling
-
-Register error handlers for centralized error logging:
+## Error Handling & Header Scrubbing
 
 ```go
 app.ErrorHandler(func(err error) {
-    sentry.CaptureException(err)
+	sentry.CaptureException(err)
 })
 ```
 
-In handlers, use `Failed()` to abort with a specific status:
-
-```go
-func handler(req *MyRequest) Response {
-    if !valid {
-        req.Failed(400, "Invalid request")
-    }
-    return Response{}
-}
-```
+In handlers, call `req.Failed(400, "Invalid request")` or return an `*auth.AuthError` (handled uniformly by `router` and `ErrorWriter`). Use `middleware.ScrubHeaders` to strip sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API key headers) before logging or telemetry.
 
 ## TypeScript Code Generation
-
-Set environment variables and run in dry-run mode:
 
 ```bash
 NOX__DRY_RUN=true NOX__CLIENT_DIR=./frontend/src/api go run .
 ```
 
-This generates a TypeScript client with typed functions for all registered routes.
-
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
-| `NOX__CORS_ALLOWED_ORIGINS` | CORS allowed origins (`*` for all) |
-| `NOX__DRY_RUN` | Enable dry-run mode for code generation |
+| `NOX__CORS_ALLOWED_ORIGINS` | CORS allowed origins (`*` with credentials is permitted in dev/test and blocked in `gin.ReleaseMode`) |
+| `NOX__DRY_RUN` | Enable dry-run mode for TypeScript code generation |
 | `NOX__CLIENT_DIR` | Output directory for generated TypeScript |
 | `NOX__GEN_OMIT_URL` | URL prefix to omit from generated function names |
 | `NOX__SHUTDOWN_TIMEOUT` | HTTP drain timeout in seconds (default: 30) |
 | `NOX__READ_HEADER_TIMEOUT` | Seconds a client may take to send request headers (default: 30) |
 | `NOX__IDLE_TIMEOUT` | Seconds a keep-alive connection may sit idle between requests (default: 120) |
 | `NOX__BODY_IDLE_TIMEOUT` | Seconds a request body may stall without progress before the read fails (default: 60) |
-| `NOX__BODY_DRAIN_GRACE` | Seconds net/http may spend draining a body a handler never finished reading (default: 2) |
+| `NOX__BODY_DRAIN_GRACE` | Seconds `net/http` may spend draining an unread body (default: 2) |
 | `PORT` | Listen port (default: 8080) |
 
 ## Version
@@ -287,7 +289,7 @@ This generates a TypeScript client with typed functions for all registered route
 ```go
 import "github.com/sevenitynet/octanox"
 
-fmt.Println(octanox.Version) // "1.1.9"
+fmt.Println(octanox.Version) // "1.4.0"
 ```
 
 ## License

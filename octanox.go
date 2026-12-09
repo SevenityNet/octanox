@@ -61,6 +61,7 @@ type Instance struct {
 	// Authenticator is the underlying authenticator that powers the Octanox framework's authentication operations. Can be nil if no authenticator has been created.
 	Authenticator     auth.Authenticator
 	authLoginBasePath string
+	errorWriter       auth.ErrorWriter
 	// hooks is a map of hooks to their respective functions.
 	hooks map[hook.Hook][]func(*Instance)
 	// errorHandlers is a list of error handlers that can be called when an error occurs.
@@ -98,6 +99,7 @@ func New() *Instance {
 		errorHandlers:     make([]func(error), 0),
 		isDebug:           gin.Mode() == gin.DebugMode,
 		isDryRun:          os.Getenv("NOX__DRY_RUN") == "true",
+		errorWriter:       auth.DefaultErrorWriter,
 		routes:            make([]router.Route, 0),
 		serializers:       serialize.NewRegistry(),
 		shutdownTimeout:   newTimeout("NOX__SHUTDOWN_TIMEOUT", 30*time.Second),
@@ -119,6 +121,13 @@ func New() *Instance {
 	}
 	router.SerializeFunc = func(obj interface{}, c ctx.Context) interface{} {
 		return Current.Serialize(obj, c)
+	}
+	router.ErrorWriterFunc = func(c *gin.Context, err error) {
+		if Current.errorWriter != nil {
+			Current.errorWriter(c, err)
+			return
+		}
+		auth.DefaultErrorWriter(c, err)
 	}
 
 	request.IsDebugFunc = func() bool { return Current.isDebug }
@@ -336,6 +345,21 @@ func (i *Instance) RegisterSerializer(obj interface{}, serializer interface{}) *
 type AuthenticatorBuilder struct {
 	instance *Instance
 	provider interface{}
+}
+
+// UseAuthenticator attaches any auth.Authenticator (including auth.ChainAuthenticator) directly to the instance.
+func (i *Instance) UseAuthenticator(a auth.Authenticator) *Instance {
+	i.Authenticator = a
+	return i
+}
+
+// SetErrorWriter overrides how SubRouter writes *auth.AuthError responses.
+func (i *Instance) SetErrorWriter(ew auth.ErrorWriter) *Instance {
+	if ew == nil {
+		ew = auth.DefaultErrorWriter
+	}
+	i.errorWriter = ew
+	return i
 }
 
 // Authenticate plugs in the authentication module into Octanox.

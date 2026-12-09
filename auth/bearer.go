@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -12,9 +13,11 @@ import (
 
 // BearerAuthenticator implements JWT Bearer token authentication.
 type BearerAuthenticator struct {
-	provider UserProvider
-	secret   []byte
-	exp      int64
+	provider   UserProvider
+	secret     []byte
+	exp        int64
+	signingAlg string
+	verifyAlgs []string
 }
 
 // NewBearerAuthenticator creates a new BearerAuthenticator.
@@ -29,6 +32,13 @@ func NewBearerAuthenticator(provider UserProvider, secret string) *BearerAuthent
 // SetExp sets the expiration time for the token in seconds.
 func (a *BearerAuthenticator) SetExp(exp int64) {
 	a.exp = exp
+}
+
+// SetSigningAlg configures the symmetric HMAC algorithm for signing and optional transition verification algorithms.
+func (a *BearerAuthenticator) SetSigningAlg(alg string, verifyAlgs ...string) *BearerAuthenticator {
+	a.signingAlg = alg
+	a.verifyAlgs = slices.Clone(verifyAlgs)
+	return a
 }
 
 // Method returns the authentication method.
@@ -97,8 +107,15 @@ const (
 )
 
 func (a *BearerAuthenticator) createToken(user model.User) (string, error) {
+	method, err := resolveHMACMethod(a.signingAlg)
+	if err != nil {
+		return "", err
+	}
+	if _, err := resolveHMACVerifyAlgs(a.signingAlg, a.verifyAlgs); err != nil {
+		return "", err
+	}
 	currTime := time.Now().Unix()
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+	token := jwt.NewWithClaims(method, jwt.MapClaims{
 		"iss": sessionJWTIssuer,
 		"aud": sessionJWTAudience,
 		"sub": user.ID(),
@@ -112,10 +129,14 @@ func (a *BearerAuthenticator) createToken(user model.User) (string, error) {
 }
 
 func (a *BearerAuthenticator) extractToken(tokenString string) *uuid.UUID {
+	validAlgs, err := resolveHMACVerifyAlgs(a.signingAlg, a.verifyAlgs)
+	if err != nil {
+		return nil
+	}
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 		return a.secret, nil
 	},
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithValidMethods(validAlgs),
 		jwt.WithIssuer(sessionJWTIssuer),
 		jwt.WithAudience(sessionJWTAudience),
 		jwt.WithExpirationRequired(),

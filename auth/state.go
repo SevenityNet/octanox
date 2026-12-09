@@ -6,80 +6,114 @@ import (
 	"time"
 )
 
-// OAuthStateStore stores ephemeral OAuth2 values with automatic expiry.
-// Implementations must support atomic Pop (get + delete) to prevent replay attacks.
+// OAuthStateStore stores ephemeral OAuth2/ceremony values with atomic Pop to prevent replay.
 type OAuthStateStore interface {
-	// Set stores a value keyed by key, auto-expiring after ttl.
 	Set(ctx context.Context, key, value string, ttl time.Duration) error
-	// Pop atomically retrieves and removes the value. Returns ("", nil) if not found or expired.
 	Pop(ctx context.Context, key string) (string, error)
 }
 
-// MemoryStateStore is an in-memory OAuthStateStore with goroutine-based TTL expiry.
-// It is the default store used by OAuth2BearerAuthenticator.
-type MemoryStateStore struct {
-	mu sync.Mutex
-	m  map[string]string
+type stateEntry struct {
+	value     string
+	expiresAt time.Time
 }
 
-// NewMemoryStateStore creates a new MemoryStateStore.
+const defaultStateStoreMaxEntries = 10000
+
+// MemoryStateStore is an in-memory OAuthStateStore using lazy expiry and bounded periodic cleanup.
+type MemoryStateStore struct {
+	mu      sync.Mutex
+	m       map[string]stateEntry
+	now     func() time.Time
+	ops     int
+	maxSize int
+}
+
 func NewMemoryStateStore() *MemoryStateStore {
 	return &MemoryStateStore{
-		m: make(map[string]string),
+		m:       make(map[string]stateEntry),
+		now:     time.Now,
+		maxSize: defaultStateStoreMaxEntries,
 	}
 }
 
-// Set stores a value with automatic expiry after ttl.
-func (s *MemoryStateStore) Set(_ context.Context, key, value string, ttl time.Duration) error {
-	s.mu.Lock()
-	s.m[key] = value
-	s.mu.Unlock()
-
-	go func() {
-		<-time.After(ttl)
-		s.mu.Lock()
-		delete(s.m, key)
-		s.mu.Unlock()
-	}()
-
-	return nil
+func (s *MemoryStateStore) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
-// Pop atomically retrieves and removes the value. Returns ("", nil) if not found.
-func (s *MemoryStateStore) Pop(_ context.Context, key string) (string, error) {
+func (s *MemoryStateStore) Set(_ context.Context, key, value string, ttl time.Duration) error {
+	now := s.currentTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	val, ok := s.m[key]
-	if ok {
-		delete(s.m, key)
-		return val, nil
+	if s.m == nil {
+		s.m = make(map[string]stateEntry)
 	}
-	return "", nil
+	if ttl <= 0 {
+		delete(s.m, key)
+		return nil
+	}
+	s.ops++
+	maxSize := s.maxSize
+	if maxSize <= 0 {
+		maxSize = defaultStateStoreMaxEntries
+	}
+	if s.ops%64 == 0 || len(s.m) >= maxSize {
+		s.sweepLocked(now, maxSize, key)
+	}
+	s.m[key] = stateEntry{
+		value:     value,
+		expiresAt: now.Add(ttl),
+	}
+	return nil
 }
 
-// FuncStateStore adapts arbitrary set/pop functions into an OAuthStateStore.
-// Use this to integrate external stores (Redis, Memcached, database) without
-// adding dependencies to Octanox.
-//
-// Example with go-redis:
-//
-//	store := auth.NewFuncStateStore(
-//	    func(ctx context.Context, key, value string, ttl time.Duration) error {
-//	        return redisClient.Set(ctx, key, value, ttl).Err()
-//	    },
-//	    func(ctx context.Context, key string) (string, error) {
-//	        val, err := redisClient.GetDel(ctx, key).Result()
-//	        if errors.Is(err, redis.Nil) { return "", nil }
-//	        return val, err
-//	    },
-//	)
+func (s *MemoryStateStore) Pop(_ context.Context, key string) (string, error) {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.m[key]
+	if !ok {
+		return "", nil
+	}
+	delete(s.m, key)
+	if !now.Before(entry.expiresAt) {
+		return "", nil
+	}
+	return entry.value, nil
+}
+
+func (s *MemoryStateStore) sweepLocked(now time.Time, maxSize int, keepKey string) {
+	for k, e := range s.m {
+		if !now.Before(e.expiresAt) {
+			delete(s.m, k)
+		}
+	}
+	if _, exists := s.m[keepKey]; exists || len(s.m) < maxSize {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range s.m {
+		if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = e.expiresAt
+		}
+	}
+	if oldestKey != "" {
+		delete(s.m, oldestKey)
+	}
+}
+
+// FuncStateStore adapts arbitrary set/pop functions (e.g. Redis GetDel) into an OAuthStateStore.
 type FuncStateStore struct {
 	setFn func(ctx context.Context, key, value string, ttl time.Duration) error
 	popFn func(ctx context.Context, key string) (string, error)
 }
 
-// NewFuncStateStore creates a new FuncStateStore with the given set and pop functions.
 func NewFuncStateStore(
 	setFn func(ctx context.Context, key, value string, ttl time.Duration) error,
 	popFn func(ctx context.Context, key string) (string, error),
@@ -87,12 +121,10 @@ func NewFuncStateStore(
 	return &FuncStateStore{setFn: setFn, popFn: popFn}
 }
 
-// Set stores a value by delegating to the wrapped set function.
 func (s *FuncStateStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
 	return s.setFn(ctx, key, value, ttl)
 }
 
-// Pop atomically retrieves and removes a value by delegating to the wrapped pop function.
 func (s *FuncStateStore) Pop(ctx context.Context, key string) (string, error) {
 	return s.popFn(ctx, key)
 }

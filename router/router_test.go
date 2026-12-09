@@ -1,13 +1,17 @@
 package router
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sevenitynet/octanox/auth"
 	"github.com/sevenitynet/octanox/ctx"
 	"github.com/sevenitynet/octanox/model"
 	"github.com/sevenitynet/octanox/request"
@@ -39,6 +43,7 @@ func resetGlobals() {
 	HasAuthenticatorFunc = nil
 	AuthenticateFunc = nil
 	SerializeFunc = nil
+	ErrorWriterFunc = nil
 }
 
 // --- DetectHTTPMethod Tests ---
@@ -355,4 +360,54 @@ func TestSubRouter_NonPointerParam(t *testing.T) {
 	sr.Register("/test", func(req testRequest) testResponse {
 		return testResponse{}
 	})
+}
+
+func TestWrapHandler_AuthErrorAndPublicStaleCookie(t *testing.T) {
+	resetGlobals()
+	HasAuthenticatorFunc = func() bool { return true }
+
+	// Missing/stale creds (nil, nil) on a public route must still invoke the handler.
+	AuthenticateFunc = func(_ *gin.Context) (model.User, error) { return nil, nil }
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/public", nil)
+	handler := reflect.ValueOf(func(req *testRequest) testResponse {
+		return testResponse{Message: "public-ok"}
+	})
+	WrapHandler(c, reflect.TypeOf(testRequest{}), handler, false, nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "public-ok") {
+		t.Fatalf("expected 200 public-ok on stale/missing creds, got %d %s", w.Code, w.Body.String())
+	}
+
+	// *auth.AuthError routes to ErrorWriterFunc (403/429) instead of panicking 500.
+	AuthenticateFunc = func(_ *gin.Context) (model.User, error) {
+		return nil, auth.ErrRateLimited.WithRetryAfter(45 * time.Second)
+	}
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest(http.MethodGet, "/protected", nil)
+	WrapHandler(c2, reflect.TypeOf(testRequest{}), handler, true, nil)
+	if w2.Code != http.StatusTooManyRequests || w2.Header().Get("Retry-After") != "45" {
+		t.Fatalf("expected 429 with Retry-After=45, got %d hdr=%q body=%s", w2.Code, w2.Header().Get("Retry-After"), w2.Body.String())
+	}
+
+	// Unexpected non-AuthError still panics so Recovery turns it into a 500.
+	AuthenticateFunc = func(_ *gin.Context) (model.User, error) {
+		return nil, errors.New("db connection refused")
+	}
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	c3.Request = httptest.NewRequest(http.MethodGet, "/protected", nil)
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		WrapHandler(c3, reflect.TypeOf(testRequest{}), handler, true, nil)
+	}()
+	if !didPanic {
+		t.Fatal("expected unexpected non-AuthError to panic for 500 recovery")
+	}
 }

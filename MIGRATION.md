@@ -1,5 +1,24 @@
 # Octanox Migration Guide
 
+## v1.4.0 Changes (Unified Modular Auth Stack & PQC Hardening)
+
+v1.4.0 keeps the `github.com/sevenitynet/octanox` module path and preserves backward compatibility for existing v1.3.0 callers while introducing the unified modular authentication stack.
+
+### Security Behavioral Changes to Check Before Upgrading
+
+1. **OIDC callback fails closed on missing nonce**: When `EnableOIDCValidation` is enabled, the OAuth2 callback now rejects state entries missing a stored nonce. Standard `/login` flows always store one.
+2. **CORS wildcard with credentials blocked in `gin.ReleaseMode`**: `NOX__CORS_ALLOWED_ORIGINS=*` continues to work with credentials in dev/test modes, but is rejected in `gin.ReleaseMode` to prevent cross-origin credential exposure. Set explicit origins in production.
+3. **Verify `id_token` subject in OIDC RPs (recommended)**: Implement `auth.OAuth2IDTokenUserProvider` (`ProvideForLoginWithIDToken`) so your app verifies `idTokenClaims["sub"]` matches the subject returned by your userinfo/profile endpoint before account lookup or upsert.
+
+### Opt-In Adoption Guide
+
+- **Pin OIDC ID-token signing algorithms (RP)**: Call `.SetAllowedOIDCAlgs([]string{auth.SigningMethodMLDSA65.Alg()})` on `OAuth2BearerAuthenticator` once your IdP issues `ML-DSA-65` tokens for that client.
+- **Upgrade symmetric access JWTs (`HS256` -> `HS384`/`HS512`) with zero downtime**: Set `SigningAlg: auth.AlgHS512` and `VerifySigningAlgs: []string{auth.AlgHS512, auth.AlgHS256}` on `SessionConfig` (or `.SetSigningAlg(auth.AlgHS512, auth.AlgHS256)` on `OAuth2BearerAuthenticator` / `BearerAuthenticator`). Live `HS256` tokens remain valid until expiry while all new tokens use `HS512`.
+- **Switch passwords to Argon2id with automatic bcrypt migration**: Use `auth.DefaultPasswordHasher()` (or `auth.NewPasswordHasher(cfg)`). `Verify` accepts both `$argon2id$` and legacy bcrypt (`$2a$`/`$2b$`/`$2y$`) hashes and returns `needsRehash = true` when a bcrypt account logs in, allowing transparent migration on next login without forcing password resets.
+- **Modular auth leaf packages**: Import only what your app uses: `octanox/auth/totp`, `octanox/auth/webauthn`, `octanox/auth/social`, `octanox/auth/device`, and `octanox/auth/oidcserver`.
+
+---
+
 ## Overview
 
 Octanox has been restructured into subpackages for better organization.

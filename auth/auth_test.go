@@ -751,10 +751,10 @@ func TestOIDCCache_HitCooldownAndRotation(t *testing.T) {
 	tok2 := sign(k2, "k2")
 
 	// First call fetches JWKS; second call within TTL hits cache.
-	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok1, server.URL, "cid", ""); err != nil {
+	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok1, server.URL, "cid", "", nil); err != nil {
 		t.Fatalf("first validate: %v", err)
 	}
-	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok1, server.URL, "cid", ""); err != nil {
+	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok1, server.URL, "cid", "", nil); err != nil {
 		t.Fatalf("cached validate: %v", err)
 	}
 	if got := hits.Load(); got != 1 {
@@ -764,7 +764,7 @@ func TestOIDCCache_HitCooldownAndRotation(t *testing.T) {
 	// Unknown kid inside cooldown must not trigger a refresh storm.
 	rotated.Store(true)
 	now = now.Add(5 * time.Second)
-	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", ""); err == nil {
+	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", "", nil); err == nil {
 		t.Fatal("expected unknown kid during cooldown")
 	}
 	if got := hits.Load(); got != 1 {
@@ -773,7 +773,7 @@ func TestOIDCCache_HitCooldownAndRotation(t *testing.T) {
 
 	// Unknown kid past cooldown refreshes once and validates the rotated key.
 	now = now.Add(6 * time.Second)
-	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", ""); err != nil {
+	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", "", nil); err != nil {
 		t.Fatalf("expected rotated key validation after cooldown, got: %v", err)
 	}
 	if got := hits.Load(); got != 2 {
@@ -782,7 +782,7 @@ func TestOIDCCache_HitCooldownAndRotation(t *testing.T) {
 
 	// TTL clamped to oidcMaxCacheTTL (15m) even though server advertised max-age=3600.
 	now = now.Add(oidcMaxCacheTTL + time.Second)
-	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", ""); err != nil {
+	if _, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), cache, tok2, server.URL, "cid", "", nil); err != nil {
 		t.Fatalf("post-expiry validate: %v", err)
 	}
 	if got := hits.Load(); got != 3 {

@@ -439,25 +439,44 @@ func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now 
 	}, nil
 }
 
+func resolveOIDCAlgs(pinned []string) ([]string, error) {
+	if len(pinned) == 0 {
+		return allowedOIDCAlgs, nil
+	}
+	out := make([]string, 0, len(pinned))
+	for _, alg := range pinned {
+		if slices.Contains(allowedOIDCAlgs, alg) && !slices.Contains(out, alg) {
+			out = append(out, alg)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("oauth: no valid OIDC signing algorithms configured")
+	}
+	return out, nil
+}
+
 // ValidateIDTokenWithIssuer validates an OIDC ID token against the given issuer using JWKS discovery.
 func ValidateIDTokenWithIssuer(idToken string, issuer string, clientID string, expectedNonce string) error {
-	_, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), defaultOIDCCache, idToken, issuer, clientID, expectedNonce)
+	_, err := validateIDTokenWithIssuerCached(context.Background(), boundedHTTPClient(nil, 0), defaultOIDCCache, idToken, issuer, clientID, expectedNonce, nil)
 	return err
 }
 
 // validateIDTokenWithIssuer runs discovery + JWKS validation over the supplied bounded client and context and returns the validated claims.
-func validateIDTokenWithIssuer(ctx context.Context, client *http.Client, idToken string, issuer string, clientID string, expectedNonce string) (jwt.MapClaims, error) {
-	return validateIDTokenWithIssuerCached(ctx, client, defaultOIDCCache, idToken, issuer, clientID, expectedNonce)
+func validateIDTokenWithIssuer(ctx context.Context, client *http.Client, idToken string, issuer string, clientID string, expectedNonce string, allowedAlgs []string) (jwt.MapClaims, error) {
+	return validateIDTokenWithIssuerCached(ctx, client, defaultOIDCCache, idToken, issuer, clientID, expectedNonce, allowedAlgs)
 }
 
 var errUnknownKID = errors.New("unknown kid")
 
-func validateIDTokenWithIssuerCached(ctx context.Context, client *http.Client, cache *oidcCache, idToken string, issuer string, clientID string, expectedNonce string) (jwt.MapClaims, error) {
+func validateIDTokenWithIssuerCached(ctx context.Context, client *http.Client, cache *oidcCache, idToken string, issuer string, clientID string, expectedNonce string, allowedAlgs []string) (jwt.MapClaims, error) {
+	effectiveAlgs, err := resolveOIDCAlgs(allowedAlgs)
+	if err != nil {
+		return nil, err
+	}
 	now := cache.currentTime()
 
 	entry, fromCache := cache.get(issuer, now)
 	if !fromCache {
-		var err error
 		entry, err = fetchOIDCKeys(ctx, client, issuer, now)
 		if err != nil {
 			return nil, err
@@ -465,19 +484,19 @@ func validateIDTokenWithIssuerCached(ctx context.Context, client *http.Client, c
 		cache.set(issuer, entry)
 	}
 
-	claims, err := parseAndVerifyIDToken(idToken, entry.keys, issuer, clientID, expectedNonce)
+	claims, err := parseAndVerifyIDToken(idToken, entry.keys, issuer, clientID, expectedNonce, effectiveAlgs)
 	if err != nil && fromCache && errors.Is(err, errUnknownKID) && cache.tryBeginRefresh(issuer, now) {
 		refreshed, fetchErr := fetchOIDCKeys(ctx, client, issuer, now)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
 		cache.set(issuer, refreshed)
-		return parseAndVerifyIDToken(idToken, refreshed.keys, issuer, clientID, expectedNonce)
+		return parseAndVerifyIDToken(idToken, refreshed.keys, issuer, clientID, expectedNonce, effectiveAlgs)
 	}
 	return claims, err
 }
 
-func parseAndVerifyIDToken(idToken string, pubByKid map[string]parsedJWK, issuer string, clientID string, expectedNonce string) (jwt.MapClaims, error) {
+func parseAndVerifyIDToken(idToken string, pubByKid map[string]parsedJWK, issuer string, clientID string, expectedNonce string, allowedAlgs []string) (jwt.MapClaims, error) {
 	token, err := jwt.Parse(idToken, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
 		if kid == "" {
@@ -492,7 +511,7 @@ func parseAndVerifyIDToken(idToken string, pubByKid map[string]parsedJWK, issuer
 		}
 		return jwk.key, nil
 	},
-		jwt.WithValidMethods(allowedOIDCAlgs),
+		jwt.WithValidMethods(allowedAlgs),
 		jwt.WithAudience(clientID),
 		jwt.WithIssuer(issuer),
 		jwt.WithExpirationRequired(),

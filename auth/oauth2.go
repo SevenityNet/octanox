@@ -43,8 +43,9 @@ type OAuth2BearerAuthenticator struct {
 	// Optional base client whose transport is preserved; nil uses http.DefaultClient.
 	httpClient *http.Client
 	// Optional login-initiation cookie that binds the OAuth state to the browser that started the login.
-	stateCookie bool
-	basePath    string
+	stateCookie    bool
+	basePath       string
+	sessionManager *SessionManager
 }
 
 // stateCookieName is the login-initiation cookie set by /login and required by the callback when state binding is enabled.
@@ -104,6 +105,12 @@ func (a *OAuth2BearerAuthenticator) SetHTTPClient(c *http.Client) *OAuth2BearerA
 	return a
 }
 
+// SetSessionManager delegates JWT minting and validation to a shared SessionManager while keeping v1.3.0 behavior when unset.
+func (a *OAuth2BearerAuthenticator) SetSessionManager(sm *SessionManager) *OAuth2BearerAuthenticator {
+	a.sessionManager = sm
+	return a
+}
+
 // Method returns the authentication method.
 func (a *OAuth2BearerAuthenticator) Method() AuthenticationMethod {
 	return AuthenticationMethodBearerOAuth2
@@ -133,8 +140,44 @@ func (a *OAuth2BearerAuthenticator) Authenticate(c *gin.Context) (model.User, er
 		}
 	}
 
+	if tokenString == "" && a.sessionManager != nil {
+		tokenString = a.sessionManager.extractTokenFromRequest(c)
+	}
+
 	if tokenString == "" {
 		return nil, nil
+	}
+
+	if a.sessionManager != nil {
+		u, err := a.sessionManager.authenticateToken(c, tokenString)
+		if err != nil || u == nil {
+			return nil, err
+		}
+		principal, ok := PrincipalFromContext(c)
+		if !ok {
+			return u, nil
+		}
+		if existing, ok := principal.Extra.(model.User); ok && existing != nil {
+			return existing, nil
+		}
+		userID, err := uuid.Parse(principal.Subject)
+		if err != nil {
+			WithPrincipal(c, nil)
+			return nil, nil
+		}
+		var user model.User
+		if cp, ok := a.provider.(OAuth2ClaimsUserProvider); ok {
+			user, err = cp.ProvideByIDWithClaims(userID, principal.Claims)
+		} else {
+			user, err = a.provider.ProvideByID(userID)
+		}
+		if err != nil || user == nil {
+			WithPrincipal(c, nil)
+			return nil, err
+		}
+		principal.Extra = user
+		WithPrincipal(c, principal)
+		return user, nil
 	}
 
 	userID, claims := a.extractToken(tokenString)
@@ -253,8 +296,12 @@ func (a *OAuth2BearerAuthenticator) callback(c *gin.Context) {
 		c.Redirect(302, a.loginSuccessRedirect+"?error="+url.QueryEscape("missing_pkce")+"&error_description="+url.QueryEscape("Missing PKCE verifier"))
 		return
 	}
-	// Retrieve expected nonce for this state (may be empty if not used)
+	// Retrieve expected nonce for this state; fail closed when OIDC ID-token validation is enabled.
 	expectedNonce, _ := a.stateStore.Pop(ctx, "n:"+state)
+	if a.validateIDToken && expectedNonce == "" {
+		a.redirectAuthError(c, "missing_nonce", "Missing OIDC nonce")
+		return
+	}
 
 	exchangeCtx, cancel := context.WithTimeout(c.Request.Context(), a.effectiveTimeout())
 	defer cancel()
@@ -309,7 +356,7 @@ func (a *OAuth2BearerAuthenticator) callback(c *gin.Context) {
 		}
 	}
 
-	jwt, err := a.createToken(user, extraClaims)
+	jwt, err := a.createToken(c.Request.Context(), user, extraClaims)
 	if err != nil {
 		// Host-supplied claims can be unserializable; fail login cleanly instead of a 500.
 		a.redirectAuthError(c, "token_creation_failed", "Login failed")
@@ -408,7 +455,27 @@ func (a *OAuth2BearerAuthenticator) SetStateStore(store OAuthStateStore) *OAuth2
 	return a
 }
 
-func (a *OAuth2BearerAuthenticator) createToken(user model.User, extraClaims map[string]any) (string, error) {
+func (a *OAuth2BearerAuthenticator) createToken(ctx context.Context, user model.User, extraClaims map[string]any) (string, error) {
+	if a.sessionManager != nil {
+		sm := a.sessionManager
+		now := sm.now()
+		ttl := time.Duration(a.exp) * time.Second
+		if ttl <= 0 {
+			ttl = sm.cfg.AccessTTL
+		}
+		sid, _ := extraClaims["sid"].(string)
+		st, _ := extraClaims["st"].(string)
+		if st == "" {
+			st = sm.cfg.DefaultSessionType
+		}
+		jti := uuid.New().String()
+		if sm.cfg.Allowlist != nil {
+			if err := sm.cfg.Allowlist.Allow(ctx, jti, user.ID().String(), ttl); err != nil {
+				return "", err
+			}
+		}
+		return sm.mintAccessToken(now, ttl, sid, jti, user.ID().String(), st, now, []string{"oauth"}, "", nil, extraClaims)
+	}
 	currTime := time.Now().Unix()
 	claims := jwt.MapClaims{}
 	// Host claims are merged first; reserved registered claims below always win.

@@ -1,16 +1,17 @@
 package router
 
 import (
+	"errors"
 	"reflect"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sevenitynet/octanox/auth"
 	"github.com/sevenitynet/octanox/ctx"
 	"github.com/sevenitynet/octanox/model"
 	"github.com/sevenitynet/octanox/request"
 )
 
-// Function variables to break circular dependencies with Instance.
-// These are set by the root octanox package during initialization.
+// Function variables wired by the root octanox package to break circular dependencies.
 var (
 	// IsDryRunFunc returns whether the instance is in dry-run mode.
 	IsDryRunFunc func() bool
@@ -22,6 +23,8 @@ var (
 	AuthenticateFunc func(c *gin.Context) (model.User, error)
 	// SerializeFunc serializes an object using the instance's serializer registry.
 	SerializeFunc func(obj interface{}, c ctx.Context) interface{}
+	// ErrorWriterFunc writes typed *auth.AuthError responses instead of panicking 500.
+	ErrorWriterFunc func(c *gin.Context, err error)
 )
 
 // WrapHandler wraps the gin context and the handler function to call the handler function with the correct parameters and handle the response.
@@ -30,6 +33,15 @@ func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, au
 	if HasAuthenticatorFunc != nil && HasAuthenticatorFunc() && AuthenticateFunc != nil {
 		usr, err := AuthenticateFunc(c)
 		if err != nil {
+			var authErr *auth.AuthError
+			if errors.As(err, &authErr) {
+				if ErrorWriterFunc != nil {
+					ErrorWriterFunc(c, err)
+				} else {
+					auth.DefaultErrorWriter(c, err)
+				}
+				return
+			}
 			panic(err)
 		}
 

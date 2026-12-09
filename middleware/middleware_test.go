@@ -431,3 +431,72 @@ func TestErrorCollector_NoEmitFunc(t *testing.T) {
 	// Should not panic even without EmitErrorFunc
 	engine.ServeHTTP(w, c.Request)
 }
+
+func TestCORS_ReleaseModeWildcardNeverAllowsCredentials(t *testing.T) {
+	origMode := gin.Mode()
+	defer gin.SetMode(origMode)
+	gin.SetMode(gin.ReleaseMode)
+
+	os.Setenv("NOX__CORS_ALLOWED_ORIGINS", "*")
+	defer os.Unsetenv("NOX__CORS_ALLOWED_ORIGINS")
+
+	cors := CORS()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
+	c.Request.Header.Set("Origin", "https://evil.example.com")
+	cors(c)
+
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected wildcard ACAO '*' in release mode, got %q", got)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Fatalf("release mode wildcard CORS must never send Allow-Credentials, got %q", got)
+	}
+
+	// Explicit allowlist in release mode still allows credentials for matched origins.
+	os.Setenv("NOX__CORS_ALLOWED_ORIGINS", "https://app.example.com")
+	cors2 := CORS()
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
+	c2.Request.Header.Set("Origin", "https://app.example.com")
+	cors2(c2)
+
+	if got := w2.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("expected explicit origin in release mode, got %q", got)
+	}
+	if got := w2.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("expected Allow-Credentials=true for explicit origin, got %q", got)
+	}
+}
+
+func TestScrubHeaders(t *testing.T) {
+	in := http.Header{
+		"Authorization":        {"Bearer secret"},
+		"Cookie":               {"session=abc"},
+		"Set-Cookie":           {"session=xyz"},
+		"X-Api-Key":            {"k1"},
+		"X-Mtn-Client-Secret":  {"s1"},
+		"X-Mtn-Internal-Token": {"t1"},
+		"X-Mtn-Edge":           {"e1"},
+		"Content-Type":         {"application/json"},
+		"X-Request-Id":         {"req-123"},
+	}
+
+	out := ScrubHeaders(in)
+	for _, sensitive := range []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Mtn-Client-Secret", "X-Mtn-Internal-Token", "X-Mtn-Edge"} {
+		if !IsSensitiveHeader(sensitive) {
+			t.Errorf("expected IsSensitiveHeader(%q) == true", sensitive)
+		}
+		if out.Get(sensitive) != "" {
+			t.Errorf("expected %s to be stripped from ScrubHeaders output", sensitive)
+		}
+	}
+	if out.Get("Content-Type") != "application/json" || out.Get("X-Request-Id") != "req-123" {
+		t.Fatalf("non-sensitive headers were not preserved: %+v", out)
+	}
+	if in.Get("Authorization") != "Bearer secret" {
+		t.Fatal("ScrubHeaders must not mutate input headers")
+	}
+}

@@ -64,7 +64,7 @@ func TestOAuth2_OnLogin_ClaimsMergedAndReservedProtected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hook returned error: %v", err)
 	}
-	token, err := a.createToken(user, claims)
+	token, err := a.createToken(context.Background(), user, claims)
 	if err != nil {
 		t.Fatalf("createToken failed: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestOAuth2_CreateToken_ReservedClaimsNotOverridable(t *testing.T) {
 
 	for _, key := range []string{"iss", "aud", "sub", "exp", "iat", "nbf", "jti"} {
 		sentinel := "HACKED-" + key
-		token, err := a.createToken(user, map[string]any{key: sentinel})
+		token, err := a.createToken(context.Background(), user, map[string]any{key: sentinel})
 		if err != nil {
 			t.Fatalf("createToken failed for %q: %v", key, err)
 		}
@@ -208,7 +208,7 @@ func TestOAuth2_Authenticate_ClaimsAwareProvider(t *testing.T) {
 	prov := &mockClaimsProvider{user: user}
 	a := newTestOAuth2(prov)
 
-	token, err := a.createToken(user, map[string]any{"sid": "session-1"})
+	token, err := a.createToken(context.Background(), user, map[string]any{"sid": "session-1"})
 	if err != nil {
 		t.Fatalf("createToken failed: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestOAuth2_Authenticate_ClaimsAwareRejection(t *testing.T) {
 	prov := &mockClaimsProvider{user: user, rejectErr: errors.New("session revoked")}
 	a := newTestOAuth2(prov)
 
-	token, _ := a.createToken(user, map[string]any{"sid": "stale"})
+	token, _ := a.createToken(context.Background(), user, map[string]any{"sid": "stale"})
 
 	got, err := a.Authenticate(bearerContext(token))
 	if err == nil {
@@ -249,7 +249,7 @@ func TestOAuth2_Authenticate_LegacyProviderFallback(t *testing.T) {
 	prov := &mockOAuth2Provider{user: user}
 	a := newTestOAuth2(prov)
 
-	token, _ := a.createToken(user, nil)
+	token, _ := a.createToken(context.Background(), user, nil)
 
 	got, err := a.Authenticate(bearerContext(token))
 	if err != nil {

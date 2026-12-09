@@ -42,21 +42,30 @@ func CORS() gin.HandlerFunc {
 		c.Writer.Header().Add("Vary", "Origin")
 
 		allowOrigin := ""
-		if wildcard {
-			// Credentialed responses cannot use "*", so reflect the request origin instead.
-			allowOrigin = origin
-		} else {
-			for _, o := range allowed {
-				if o == origin {
-					allowOrigin = origin
-					break
-				}
+		allowCredentials := false
+		for _, o := range allowed {
+			if o == origin {
+				allowOrigin = origin
+				allowCredentials = true
+				break
+			}
+		}
+		if allowOrigin == "" && wildcard {
+			if gin.Mode() == gin.ReleaseMode {
+				// Release mode never combines wildcard CORS with credentials.
+				allowOrigin = "*"
+			} else if origin != "" {
+				// Local dev keeps reflecting origin with credentials when NOX__CORS_ALLOWED_ORIGINS=*.
+				allowOrigin = origin
+				allowCredentials = true
 			}
 		}
 
 		if allowOrigin != "" {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", allowOrigin)
-			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+			if allowCredentials {
+				c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 		}
 
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, PATCH, POST, PUT, DELETE, OPTIONS")

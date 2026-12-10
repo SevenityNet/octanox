@@ -122,19 +122,19 @@ Protect Gin or Octanox routes with `ChainAuthenticator`, `SessionManager.Middlew
 
 ### Password Hashing (`octanox/auth`)
 
-`PasswordHasher` defaults to **Argon2id** (`m=65536` KiB, `t=2`, `p=1`, 16-byte salt, 32-byte key, up to 1024-byte passwords) and transparently verifies legacy bcrypt hashes with `needsRehash = true` so accounts upgrade automatically on next login:
+`PasswordHasher` defaults to **Argon2id** (`m=65536` KiB / 64 MiB, `t=2`, `p=1`, 16-byte salt, 32-byte key, up to 1024-byte passwords, with a built-in `DefaultArgon2MaxConcurrency` cap of 4 concurrent Argon2id operations configurable via `MaxConcurrency`) and transparently verifies legacy bcrypt hashes with `needsRehash = true` so accounts upgrade automatically on next login:
 
 ```go
 hasher := auth.DefaultPasswordHasher() // Argon2id by default; or auth.NewPasswordHasher(cfg)
 
-hash, err := hasher.Hash(password)
-needsRehash, err := hasher.Verify(password, storedHash)
+hash, err := hasher.HashContext(ctx, password)
+needsRehash, err := hasher.VerifyContext(ctx, password, storedHash)
 if err == nil && needsRehash {
-	// Rehash with hasher.Hash(password) and persist conditionally
+	// Rehash with hasher.HashContext(ctx, password) and persist conditionally
 }
 ```
 
-Empty `storedHash` runs a timing-equalized decoy work factor matching `DecoyAlgorithm` (defaults to the configured `Algorithm`, supporting bcrypt decoys on Argon2id hashers during migrations). Legacy `HashPassword` / `VerifyPassword` helpers remain available for bcrypt callers.
+`Hash` and `Verify` remain available as `context.Background()` wrappers, while `HashContext` and `VerifyContext` abort queued callers when their request context cancels. Empty `storedHash` runs a timing-equalized decoy work factor matching `DecoyAlgorithm` (defaults to the configured `Algorithm`, supporting bcrypt decoys on Argon2id hashers during migrations). Legacy `HashPassword` / `VerifyPassword` helpers remain available for bcrypt callers.
 
 ### OAuth2 / OIDC Relying Party (`octanox/auth`)
 
@@ -168,11 +168,12 @@ app.Authenticate(&myOAuth2Provider{}).
 
 - Passkeys (with User Verification) and OIDC RP logins satisfy MFA by default.
 - Social OAuth2 providers require MFA by default unless explicitly opted in via `MFAPolicy.SkipProviders`.
-- Rate limiting is enforced before credential verification when MFA verifiers are configured.
+- Rate limiting is enforced before credential verification when MFA verifiers are configured, with separate `MFARatePolicy` (per-subject `MFARateScopeSub`) and `MFAIPRatePolicy` (per-IP `MFARateScopeIP`, defaulting to `max(5*MFARatePolicy.Limit, 50)`) budgets plus `RetryAfter` on `MaxPendingAttempts`.
+- When `StateStore` implements `ReadableStateStore` (including `MemoryStateStore` and `ReadableFuncStateStore`), `VerifyPendingMFA` reads challenges non-destructively, tracks per-challenge attempts under `MFARateScopeChallenge`, and atomically `Pop`s only on success or attempt exhaustion.
 
 ### TOTP, WebAuthn/Passkeys, Social, Device, and OIDC Server
 
-- **`octanox/auth/totp`**: Enrollment, verification with single-use replay guard (`ReplayGuard`), optional `RateLimiter` for enrollment/disable, and `bch:v1:` / peppered HMAC-SHA256 `bch:v2:` (`BackupCodePepper`) backup codes.
+- **`octanox/auth/totp`**: Enrollment (with optional `CompareAndActivateStore` / `ErrSecretChanged` compare-and-activate safety), verification with single-use replay guard (`ReplayGuard`) and backup-code recovery fallback if secret decryption fails, optional `RateLimiter` (`RateScopeEnroll` / `RateScopeDisable`), `bch:v1:` / peppered HMAC-SHA256 `bch:v2:` (`BackupCodePepper`) backup codes, and context-propagated audit IPs via `auth.WithClientIP`.
 - **`octanox/auth/webauthn`**: Registration (with `excludeCredentials` for existing credentials), discoverable login, and 2FA proof ceremonies, `PQCCredentialParameters()` (preferring `ML-DSA-65`/`87`/`44` then `ES384`/`ES512` before classical fallbacks), raw 16-byte or legacy user handles, resilient skipping/auditing of corrupt records, and `CredentialRecord.Algorithm` COSE tracking.
 - **`octanox/auth/social`**: Generic OAuth2 social login & account linking (PKCE S256, state cookie binding, `ValidateSafeRedirect`) plus `DiscordPreset`.
 - **`octanox/auth/device`**: Device pull flow (with non-destructive polling on `ReadableStateStore`, configurable `UserCodeFormat`, dedicated poll rate-limit budget, and `StartPullWithMeta`) and native/desktop one-time handoff codes (`CreateHandoffWithMeta`) with `MaxAuthTime` freshness checks.
@@ -293,7 +294,7 @@ NOX__DRY_RUN=true NOX__CLIENT_DIR=./frontend/src/api go run .
 ```go
 import "github.com/sevenitynet/octanox"
 
-fmt.Println(octanox.Version) // "1.4.1"
+fmt.Println(octanox.Version) // "1.4.2"
 ```
 
 ## License

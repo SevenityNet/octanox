@@ -24,12 +24,16 @@ const (
 	AuditTOTPEnrolled     = "totp_enrolled"
 	AuditTOTPDisabled     = "totp_disabled"
 	AuditTOTPAdminRemoved = "totp_admin_removed"
+
+	RateScopeEnroll  = "totp:enroll:sub"
+	RateScopeDisable = "totp:disable:sub"
 )
 
 var (
 	ErrAlreadyEnrolled    = errors.New("totp: already enrolled")
 	ErrNotEnrolled        = errors.New("totp: not enrolled")
 	ErrReplayGuardMissing = errors.New("totp: replay guard is required")
+	ErrSecretChanged      = errors.New("totp: pending secret changed during enrollment")
 )
 
 var defaultValidateOpts = ptotp.ValidateOpts{
@@ -119,6 +123,10 @@ type Store interface {
 	ActivateSecret(ctx context.Context, subject string, hashedBackupCodes []string) error
 	Disable(ctx context.Context, subject string) error
 	ConsumeBackupCode(ctx context.Context, subject string, matcher func(stored string) bool) (consumed bool, err error)
+}
+
+type CompareAndActivateStore interface {
+	ActivateSecretIfMatch(ctx context.Context, subject, expectedStoredSecret string, hashedBackupCodes []string) error
 }
 
 type Config struct {
@@ -223,7 +231,7 @@ func (s *Service) VerifyEnroll(ctx context.Context, subject, code string) ([]str
 	if subject == "" {
 		return nil, auth.ErrMFAInvalid
 	}
-	if err := s.reserveRateLimit(ctx, "totp:enroll:sub", subject); err != nil {
+	if err := s.reserveRateLimit(ctx, RateScopeEnroll, subject); err != nil {
 		return nil, err
 	}
 	code = strings.TrimSpace(code)
@@ -268,11 +276,15 @@ func (s *Service) VerifyEnroll(ctx context.Context, subject, code string) ([]str
 		}
 		hashedCodes[i] = h
 	}
-	if err := s.cfg.Store.ActivateSecret(ctx, subject, hashedCodes); err != nil {
+	if casStore, ok := s.cfg.Store.(CompareAndActivateStore); ok {
+		if err := casStore.ActivateSecretIfMatch(ctx, subject, storedSecret, hashedCodes); err != nil {
+			return nil, err
+		}
+	} else if err := s.cfg.Store.ActivateSecret(ctx, subject, hashedCodes); err != nil {
 		return nil, err
 	}
 	if s.cfg.RateLimiter != nil {
-		_ = s.cfg.RateLimiter.Reset(ctx, "totp:enroll:sub", subject)
+		_ = s.cfg.RateLimiter.Reset(ctx, RateScopeEnroll, subject)
 	}
 	auth.EmitAudit(ctx, s.cfg.Audit, auth.AuditEvent{
 		Type:      AuditTOTPEnrolled,
@@ -295,11 +307,8 @@ func (s *Service) Verify(ctx context.Context, subject string, factor auth.MFAFac
 	if !verified || storedSecret == "" {
 		return auth.ErrMFAInvalid
 	}
-	plainSecret, err := s.decryptSecret(storedSecret)
-	if err != nil {
-		return err
-	}
-	if s.validateCode(plainSecret, code) {
+	plainSecret, decryptErr := s.decryptSecret(storedSecret)
+	if decryptErr == nil && s.validateCode(plainSecret, code) {
 		if err := s.claimCode(ctx, subject, code); err != nil {
 			return err
 		}
@@ -314,6 +323,9 @@ func (s *Service) Verify(ctx context.Context, subject string, factor auth.MFAFac
 	if consumed {
 		return nil
 	}
+	if decryptErr != nil {
+		return decryptErr
+	}
 	return auth.ErrMFAInvalid
 }
 
@@ -321,7 +333,7 @@ func (s *Service) Disable(ctx context.Context, subject, code string) error {
 	if subject == "" {
 		return auth.ErrMFAInvalid
 	}
-	if err := s.reserveRateLimit(ctx, "totp:disable:sub", subject); err != nil {
+	if err := s.reserveRateLimit(ctx, RateScopeDisable, subject); err != nil {
 		return err
 	}
 	if err := s.Verify(ctx, subject, auth.MFAFactor{Method: "totp", Code: code}); err != nil {
@@ -331,7 +343,7 @@ func (s *Service) Disable(ctx context.Context, subject, code string) error {
 		return err
 	}
 	if s.cfg.RateLimiter != nil {
-		_ = s.cfg.RateLimiter.Reset(ctx, "totp:disable:sub", subject)
+		_ = s.cfg.RateLimiter.Reset(ctx, RateScopeDisable, subject)
 	}
 	auth.EmitAudit(ctx, s.cfg.Audit, auth.AuditEvent{
 		Type:      AuditTOTPDisabled,

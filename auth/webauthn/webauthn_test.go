@@ -1,6 +1,7 @@
 package webauthn
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -24,6 +25,7 @@ type memoryWebAuthnStore struct {
 	mu          sync.Mutex
 	records     []CredentialRecord
 	disableCall int
+	loadErr     error
 }
 
 func (s *memoryWebAuthnStore) HasCredentialIDHash(_ context.Context, credIDHash string) (bool, error) {
@@ -50,6 +52,9 @@ func (s *memoryWebAuthnStore) CreateCredential(_ context.Context, rec Credential
 func (s *memoryWebAuthnStore) LoadCredentialsForAssertion(_ context.Context, subject, legacyHint string) ([]CredentialRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
 	var out []CredentialRecord
 	for _, r := range s.records {
 		if r.Subject != subject {
@@ -482,5 +487,78 @@ func TestTwoFactorAndMFAVerifierProof(t *testing.T) {
 	now = now.Add(3 * time.Minute)
 	if err := svc.Verify(ctx, subjectUUID, auth.MFAFactor{Method: "webauthn_proof", Code: proof3}); !errors.Is(err, auth.ErrMFAInvalid) {
 		t.Fatalf("expected expired proof rejected, got %v", err)
+	}
+}
+
+func TestBeginRegistrationExcludesExistingAndSkipsCorruptCredentials(t *testing.T) {
+	ctx := context.Background()
+	store := &memoryWebAuthnStore{}
+	box := mustFidoBox(t)
+	var audits []auth.AuditEvent
+	svc, err := NewService(Config{
+		RPDisplayName: "MTN",
+		RPID:          "example.com",
+		RPOrigins:     []string{"https://example.com"},
+		StateStore:    auth.NewMemoryStateStore(),
+		SecretBox:     box,
+		Store:         store,
+		Audit:         func(_ context.Context, e auth.AuditEvent) { audits = append(audits, e) },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	const subjectUUID = "550e8400-e29b-41d4-a716-446655440000"
+	state1, opts1, err := svc.BeginRegistration(ctx, subjectUUID, "alice@example.com", "Key 1", nil)
+	if err != nil {
+		t.Fatalf("BeginRegistration 1: %v", err)
+	}
+	if len(opts1.Response.CredentialExcludeList) != 0 {
+		t.Fatalf("expected empty excludeCredentials initially, got %d", len(opts1.Response.CredentialExcludeList))
+	}
+	handle := defaultUserHandle(subjectUUID)
+	va := newVirtualAuthenticator(t, "example.com", "https://example.com", []byte("cred-valid-1"), handle)
+	if _, err := svc.FinishRegistration(ctx, state1, subjectUUID, va.makeCreationResponse(t, opts1.Response.Challenge, 1, true)); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+
+	// Inject two corrupt records (bad ciphertext + valid ciphertext with broken JSON) alongside the valid credential.
+	badJSONEnc, _ := box.Encrypt("{not-json")
+	store.records = append(store.records,
+		CredentialRecord{ID: "corrupt-decrypt", Subject: subjectUUID, CredentialIDHash: "hash-corrupt-1", EncryptedData: "fenc:corrupted"},
+		CredentialRecord{ID: "corrupt-json", Subject: subjectUUID, CredentialIDHash: "hash-corrupt-2", EncryptedData: badJSONEnc},
+	)
+
+	// Second registration skips corrupt records, audits both, and includes the valid credential in excludeCredentials.
+	_, opts2, err := svc.BeginRegistration(ctx, subjectUUID, "alice@example.com", "Key 2", nil)
+	if err != nil {
+		t.Fatalf("BeginRegistration 2: %v", err)
+	}
+	if len(opts2.Response.CredentialExcludeList) != 1 || !bytes.Equal(opts2.Response.CredentialExcludeList[0].CredentialID, va.credID) {
+		t.Fatalf("expected valid credential in excludeCredentials, got %+v", opts2.Response.CredentialExcludeList)
+	}
+	if len(audits) != 2 || audits[0].Type != auth.AuditCredentialCorrupt || audits[0].Reason != "decrypt_failed" || audits[1].Type != auth.AuditCredentialCorrupt || audits[1].Reason != "unmarshal_failed" {
+		t.Fatalf("expected 2 AuditCredentialCorrupt events, got %+v", audits)
+	}
+
+	// Discoverable login still succeeds with the valid sibling credential despite corrupt rows.
+	loginState, loginOpts, err := svc.BeginDiscoverableLogin(ctx)
+	if err != nil {
+		t.Fatalf("BeginDiscoverableLogin: %v", err)
+	}
+	res, err := svc.FinishDiscoverableLogin(ctx, loginState, va.makeAssertionResponse(t, loginOpts.Response.Challenge, 2, true))
+	if err != nil || res.Subject != subjectUUID {
+		t.Fatalf("expected valid sibling login to succeed, got res=%+v err=%v", res, err)
+	}
+
+	// Store load failure during BeginRegistration must not block recovery registration.
+	store.loadErr = errors.New("corrupt row in legacy store")
+	defer func() { store.loadErr = nil }()
+	_, opts3, err := svc.BeginRegistration(ctx, subjectUUID, "alice@example.com", "Recovery Key", nil)
+	if err != nil {
+		t.Fatalf("expected BeginRegistration to succeed despite load error, got %v", err)
+	}
+	if len(opts3.Response.CredentialExcludeList) != 0 {
+		t.Fatalf("expected empty excludeCredentials on load error, got %d", len(opts3.Response.CredentialExcludeList))
 	}
 }

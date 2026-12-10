@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -675,5 +676,293 @@ func TestSessionManager_SigningAlgAndDualAlgTransition(t *testing.T) {
 	}
 	if got, _ := oauthBad.extractToken(legacyBearerTok); got != nil {
 		t.Fatal("expected OAuth2BearerAuthenticator with invalid alg to fail closed on extractToken")
+	}
+}
+
+type typedTestSessionStore struct {
+	*testSessionStore
+	forceReturnType string
+}
+
+func (s *typedTestSessionStore) RotateSessionForTypes(ctx context.Context, rawRefresh string, now time.Time, newRawRefresh string, nextTTL time.Duration, allowedTypes []string) (*RotateResult, error) {
+	s.mu.Lock()
+	h, _ := DefaultTokenHash(rawRefresh)
+	for _, sess := range s.sessions {
+		if sess.currentHash == h || sess.previousHash == h {
+			st := sess.rec.SessionType
+			if st == "" {
+				st = "browser"
+			}
+			if s.forceReturnType == "" && len(allowedTypes) > 0 && !slices.Contains(allowedTypes, st) {
+				s.mu.Unlock()
+				return &RotateResult{Match: MatchTypeDisallowed, Session: sess.rec}, nil
+			}
+			break
+		}
+	}
+	s.mu.Unlock()
+	res, err := s.RotateSession(ctx, rawRefresh, now, newRawRefresh, nextTTL)
+	if err == nil && res != nil && s.forceReturnType != "" {
+		res.Session.SessionType = s.forceReturnType
+	}
+	return res, err
+}
+
+func TestSessionManager_RefreshAllowedTypesAndTTLCapping(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	// Plain SessionStore without TypedSessionStore must error before rotating.
+	plainStore := newTestSessionStore(0)
+	smPlain, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		AccessTTL:    time.Hour,
+		RefreshTTL:   24 * time.Hour,
+		Store:        plainStore,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	plainPair, err := smPlain.Issue(ctx, IssueParams{Subject: "u-plain", SessionType: "native"})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if _, err := smPlain.Refresh(ctx, plainPair.RefreshToken, time.Hour, "127.0.0.1", "browser"); err == nil {
+		t.Fatal("expected error when store does not implement TypedSessionStore")
+	}
+	// Original refresh token must remain unrotated after the rejected call.
+	if _, err := smPlain.Refresh(ctx, plainPair.RefreshToken, time.Hour, "127.0.0.1"); err != nil {
+		t.Fatalf("expected unrotated refresh token to remain valid, got %v", err)
+	}
+
+	// TypedSessionStore rejects disallowed session types before rotation and leaves token intact.
+	typedStore := &typedTestSessionStore{testSessionStore: newTestSessionStore(0)}
+	smTyped, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		AccessTTL:    time.Hour,
+		RefreshTTL:   24 * time.Hour,
+		Store:        typedStore,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager typed: %v", err)
+	}
+	nativePair, err := smTyped.Issue(ctx, IssueParams{
+		Subject:     "u-typed",
+		SessionType: "native",
+		AccessTTL:   2 * time.Hour,
+		RefreshTTL:  10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Issue capped: %v", err)
+	}
+	if !nativePair.AccessExpiresAt.Equal(now.Add(10 * time.Minute)) {
+		t.Fatalf("Issue must cap AccessTTL at RefreshTTL: want %v, got %v", now.Add(10*time.Minute), nativePair.AccessExpiresAt)
+	}
+
+	if _, err := smTyped.Refresh(ctx, nativePair.RefreshToken, 5*time.Minute, "127.0.0.1", "browser"); !errors.Is(err, ErrSessionTypeDisallowed) {
+		t.Fatalf("expected ErrSessionTypeDisallowed, got %v", err)
+	}
+	// Original token still works when refreshed with its allowed session type and caps AccessTTL at session ExpiresAt.
+	refreshed, err := smTyped.Refresh(ctx, nativePair.RefreshToken, 5*time.Minute, "127.0.0.1", "native")
+	if err != nil {
+		t.Fatalf("Refresh with allowed type failed: %v", err)
+	}
+	if !refreshed.AccessExpiresAt.Equal(now.Add(5 * time.Minute)) {
+		t.Fatalf("Refresh must cap AccessTTL at remaining session lifetime: want %v, got %v", now.Add(5*time.Minute), refreshed.AccessExpiresAt)
+	}
+	// Defense-in-depth rejects disallowed type even if store returns MatchCurrent.
+	typedStore.forceReturnType = "browser"
+	if _, err := smTyped.Refresh(ctx, refreshed.RefreshToken, 5*time.Minute, "127.0.0.1", "native"); !errors.Is(err, ErrSessionTypeDisallowed) {
+		t.Fatalf("expected defense-in-depth ErrSessionTypeDisallowed, got %v", err)
+	}
+}
+
+func TestAuthenticate_BearerBeatsStaleCookieAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	uValid := &mockUser{id: uuid.New(), roles: []string{"user"}}
+	sm, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		CookieName:   "sm_access",
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	pairValid, err := sm.Issue(context.Background(), IssueParams{Subject: uValid.id.String()})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+
+	// Valid Bearer succeeds despite stale cookie.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.Header.Set("Authorization", "Bearer "+pairValid.AccessToken)
+	req.AddCookie(&http.Cookie{Name: "sm_access", Value: "stale.invalid.jwt"})
+	c.Request = req
+	got, err := sm.Authenticate(c)
+	if err != nil || got == nil || got.ID() != uValid.id {
+		t.Fatalf("expected valid Bearer to beat stale cookie, got u=%v err=%v", got, err)
+	}
+
+	// Stale Bearer falls back to valid cookie.
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	req2 := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req2.Header.Set("Authorization", "Bearer stale.invalid.jwt")
+	req2.AddCookie(&http.Cookie{Name: "sm_access", Value: pairValid.AccessToken})
+	c2.Request = req2
+	got2, err := sm.Authenticate(c2)
+	if err != nil || got2 == nil || got2.ID() != uValid.id {
+		t.Fatalf("expected fallback to valid cookie when Bearer is stale, got u=%v err=%v", got2, err)
+	}
+
+	// Same precedence and fallback on OAuth2BearerAuthenticator with SessionManager and cookie auth.
+	prov := &mockOAuth2Provider{user: uValid}
+	oa := NewOAuth2BearerAuthenticator(OAuth2Config{
+		Provider: prov,
+		Secret:   string(testAccessSecret),
+	}).EnableCookieAuth("oauth_access", "", false).SetSessionManager(sm)
+
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	req3 := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req3.Header.Set("Authorization", "Bearer "+pairValid.AccessToken)
+	req3.AddCookie(&http.Cookie{Name: "oauth_access", Value: "stale.cookie.token"})
+	c3.Request = req3
+	got3, err := oa.Authenticate(c3)
+	if err != nil || got3 == nil || got3.ID() != uValid.id {
+		t.Fatalf("OAuth2 expected valid Bearer to beat stale cookie, got u=%v err=%v", got3, err)
+	}
+
+	w4 := httptest.NewRecorder()
+	c4, _ := gin.CreateTestContext(w4)
+	req4 := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req4.Header.Set("Authorization", "Bearer stale.bearer.token")
+	req4.AddCookie(&http.Cookie{Name: "oauth_access", Value: pairValid.AccessToken})
+	c4.Request = req4
+	got4, err := oa.Authenticate(c4)
+	if err != nil || got4 == nil || got4.ID() != uValid.id {
+		t.Fatalf("OAuth2 expected fallback to valid cookie when Bearer is stale, got u=%v err=%v", got4, err)
+	}
+}
+
+type testSessionAllowlist struct {
+	mu      sync.Mutex
+	entries map[string]struct{ subject, sessionID string }
+}
+
+func newTestSessionAllowlist() *testSessionAllowlist {
+	return &testSessionAllowlist{entries: make(map[string]struct{ subject, sessionID string })}
+}
+
+func (a *testSessionAllowlist) Allow(_ context.Context, jti, subject string, _ time.Duration) error {
+	return a.AllowForSession(context.Background(), jti, subject, "", 0)
+}
+
+func (a *testSessionAllowlist) AllowForSession(_ context.Context, jti, subject, sessionID string, _ time.Duration) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.entries[jti] = struct{ subject, sessionID string }{subject: subject, sessionID: sessionID}
+	return nil
+}
+
+func (a *testSessionAllowlist) IsAllowed(_ context.Context, jti string) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.entries[jti]
+	return ok, nil
+}
+
+func (a *testSessionAllowlist) Revoke(_ context.Context, jti string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.entries, jti)
+	return nil
+}
+
+func (a *testSessionAllowlist) RevokeSession(_ context.Context, sessionID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for jti, e := range a.entries {
+		if e.sessionID == sessionID {
+			delete(a.entries, jti)
+		}
+	}
+	return nil
+}
+
+func (a *testSessionAllowlist) RevokeAllForSubject(_ context.Context, subject string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for jti, e := range a.entries {
+		if e.subject == subject {
+			delete(a.entries, jti)
+		}
+	}
+	return nil
+}
+
+func TestSessionTokenAllowlist_SessionAndSubjectRevocation(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	store := newTestSessionStore(0)
+	allow := newTestSessionAllowlist()
+	sm, err := NewSessionManager(SessionConfig{
+		AccessSecret: testAccessSecret,
+		Store:        store,
+		Allowlist:    allow,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	ctx := context.Background()
+	sub := uuid.New().String()
+
+	p1, err := sm.Issue(ctx, IssueParams{Subject: sub})
+	if err != nil {
+		t.Fatalf("Issue p1: %v", err)
+	}
+	p2, err := sm.Issue(ctx, IssueParams{Subject: sub})
+	if err != nil {
+		t.Fatalf("Issue p2: %v", err)
+	}
+
+	// RevokeSession removes only p1's JTI while keeping p2 allowed.
+	if err := sm.RevokeSession(ctx, p1.SessionID, sub, "127.0.0.1"); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if ok, _ := allow.IsAllowed(ctx, p1.JTI); ok {
+		t.Fatal("expected p1 JTI revoked by RevokeSession")
+	}
+	if ok, _ := allow.IsAllowed(ctx, p2.JTI); !ok {
+		t.Fatal("expected p2 JTI still allowed after revoking p1")
+	}
+
+	// Refresh reuse revokes all remaining JTIs for the subject.
+	p2Next, err := sm.Refresh(ctx, p2.RefreshToken, time.Hour, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Refresh p2: %v", err)
+	}
+	if ok, _ := allow.IsAllowed(ctx, p2Next.JTI); !ok {
+		t.Fatal("expected refreshed JTI allowed")
+	}
+	now = now.Add(time.Minute)
+	if _, err := sm.Refresh(ctx, p2.RefreshToken, time.Hour, "127.0.0.1"); !errors.Is(err, ErrRefreshReused) {
+		t.Fatalf("expected ErrRefreshReused, got %v", err)
+	}
+	if ok, _ := allow.IsAllowed(ctx, p2Next.JTI); ok {
+		t.Fatal("expected MatchReused to revoke all allowlisted JTIs for subject")
+	}
+
+	// RevokeAllSessions revokes all allowlisted JTIs for the subject.
+	p3, _ := sm.Issue(ctx, IssueParams{Subject: sub})
+	if err := sm.RevokeAllSessions(ctx, sub, "127.0.0.1"); err != nil {
+		t.Fatalf("RevokeAllSessions: %v", err)
+	}
+	if ok, _ := allow.IsAllowed(ctx, p3.JTI); ok {
+		t.Fatal("expected p3 JTI revoked by RevokeAllSessions")
 	}
 }

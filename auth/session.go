@@ -31,6 +31,7 @@ const (
 	MatchGraceRejected
 	MatchReused
 	MatchExpired
+	MatchTypeDisallowed
 )
 
 type SessionRecord struct {
@@ -55,10 +56,18 @@ type RotateResult struct {
 	Session SessionRecord
 }
 
+// TokenAllowlist tracks active access-token JTIs; implementations without SessionTokenAllowlist rely on SessionStore.ValidateSession for per-session revocation.
 type TokenAllowlist interface {
 	Allow(ctx context.Context, jti, subject string, ttl time.Duration) error
 	IsAllowed(ctx context.Context, jti string) (bool, error)
 	Revoke(ctx context.Context, jti string) error
+}
+
+type SessionTokenAllowlist interface {
+	TokenAllowlist
+	AllowForSession(ctx context.Context, jti, subject, sessionID string, ttl time.Duration) error
+	RevokeSession(ctx context.Context, sessionID string) error
+	RevokeAllForSubject(ctx context.Context, subject string) error
 }
 
 type SessionStore interface {
@@ -68,6 +77,10 @@ type SessionStore interface {
 	RevokeSession(ctx context.Context, sessionID string) error
 	RevokeAllSessions(ctx context.Context, subject string) error
 	UpdateAuthTime(ctx context.Context, sessionID string, authTime time.Time, amr []string) error
+}
+
+type TypedSessionStore interface {
+	RotateSessionForTypes(ctx context.Context, rawRefreshToken string, now time.Time, newRawRefreshToken string, nextTTL time.Duration, allowedTypes []string) (*RotateResult, error)
 }
 
 const (
@@ -264,6 +277,9 @@ func (sm *SessionManager) Issue(ctx context.Context, params IssueParams) (*Token
 	if refreshTTL <= 0 {
 		refreshTTL = sm.cfg.RefreshTTL
 	}
+	if accessTTL > refreshTTL {
+		accessTTL = refreshTTL
+	}
 	authTime := params.AuthTime
 	if authTime.IsZero() {
 		authTime = now
@@ -298,10 +314,8 @@ func (sm *SessionManager) Issue(ctx context.Context, params IssueParams) (*Token
 			sessionID = sid
 		}
 	}
-	if sm.cfg.Allowlist != nil {
-		if err := sm.cfg.Allowlist.Allow(ctx, jti, params.Subject, accessTTL); err != nil {
-			return nil, err
-		}
+	if err := sm.allowToken(ctx, jti, params.Subject, sessionID, accessTTL); err != nil {
+		return nil, err
 	}
 	accessTok, err := sm.mintAccessToken(now, accessTTL, sessionID, jti, params.Subject, sessionType, authTime, rec.AMR, params.Impersonator, rec.Roles, params.Claims)
 	if err != nil {
@@ -320,9 +334,17 @@ func (sm *SessionManager) Issue(ctx context.Context, params IssueParams) (*Token
 	}, nil
 }
 
-func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, nextTTL time.Duration, clientIP string) (*TokenPair, error) {
+func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, nextTTL time.Duration, clientIP string, allowedSessionTypes ...string) (*TokenPair, error) {
 	if sm.cfg.Store == nil {
 		return nil, errors.New("auth: session store is not configured")
+	}
+	var typedStore TypedSessionStore
+	if len(allowedSessionTypes) > 0 {
+		var ok bool
+		typedStore, ok = sm.cfg.Store.(TypedSessionStore)
+		if !ok {
+			return nil, errors.New("auth: session store does not implement TypedSessionStore")
+		}
 	}
 	if rawRefreshToken == "" {
 		return nil, ErrUnauthorized
@@ -335,7 +357,12 @@ func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, n
 	if err != nil {
 		return nil, err
 	}
-	res, err := sm.cfg.Store.RotateSession(ctx, rawRefreshToken, now, newRawRefresh, nextTTL)
+	var res *RotateResult
+	if typedStore != nil {
+		res, err = typedStore.RotateSessionForTypes(ctx, rawRefreshToken, now, newRawRefresh, nextTTL, allowedSessionTypes)
+	} else {
+		res, err = sm.cfg.Store.RotateSession(ctx, rawRefreshToken, now, newRawRefresh, nextTTL)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +375,11 @@ func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, n
 		if res.Session.Subject != "" {
 			if revokeErr := sm.cfg.Store.RevokeAllSessions(ctx, res.Session.Subject); revokeErr != nil {
 				reason = "refresh_token_reused; revoke_all_failed: " + revokeErr.Error()
+			}
+			if sa, ok := sm.cfg.Allowlist.(SessionTokenAllowlist); ok {
+				if allowErr := sa.RevokeAllForSubject(ctx, res.Session.Subject); allowErr != nil {
+					reason += "; allowlist_revoke_all_failed: " + allowErr.Error()
+				}
 			}
 		}
 		EmitAudit(ctx, sm.cfg.Audit, AuditEvent{
@@ -362,6 +394,8 @@ func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, n
 		return nil, ErrRefreshReused
 	case MatchGraceRejected:
 		return nil, ErrRefreshReused
+	case MatchTypeDisallowed:
+		return nil, ErrSessionTypeDisallowed
 	case MatchGrace, MatchCurrent:
 	default:
 		return nil, ErrUnauthorized
@@ -371,20 +405,26 @@ func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, n
 	if sessionType == "" {
 		sessionType = sm.cfg.DefaultSessionType
 	}
-	jti := uuid.New().String()
-	if sm.cfg.Allowlist != nil {
-		if err := sm.cfg.Allowlist.Allow(ctx, jti, res.Session.Subject, sm.cfg.AccessTTL); err != nil {
-			return nil, err
-		}
-	}
-	// Preserve AuthTime verbatim on refresh so token rotation never extends step-up freshness.
-	accessTok, err := sm.mintAccessToken(now, sm.cfg.AccessTTL, res.Session.SessionID, jti, res.Session.Subject, sessionType, res.Session.AuthTime, res.Session.AMR, res.Session.Impersonator, res.Session.Roles, res.Session.Claims)
-	if err != nil {
-		return nil, err
+	if len(allowedSessionTypes) > 0 && !slices.Contains(allowedSessionTypes, sessionType) {
+		return nil, ErrSessionTypeDisallowed
 	}
 	refreshExp := res.Session.ExpiresAt
 	if refreshExp.IsZero() {
 		refreshExp = now.Add(nextTTL)
+	}
+	rem := refreshExp.Sub(now)
+	if rem <= 0 {
+		return nil, ErrUnauthorized
+	}
+	accessTTL := min(sm.cfg.AccessTTL, rem)
+	jti := uuid.New().String()
+	if err := sm.allowToken(ctx, jti, res.Session.Subject, res.Session.SessionID, accessTTL); err != nil {
+		return nil, err
+	}
+	// Preserve AuthTime verbatim on refresh so token rotation never extends step-up freshness.
+	accessTok, err := sm.mintAccessToken(now, accessTTL, res.Session.SessionID, jti, res.Session.Subject, sessionType, res.Session.AuthTime, res.Session.AMR, res.Session.Impersonator, res.Session.Roles, res.Session.Claims)
+	if err != nil {
+		return nil, err
 	}
 	return &TokenPair{
 		AccessToken:      accessTok,
@@ -392,7 +432,7 @@ func (sm *SessionManager) Refresh(ctx context.Context, rawRefreshToken string, n
 		SessionID:        res.Session.SessionID,
 		JTI:              jti,
 		SessionType:      sessionType,
-		AccessExpiresAt:  now.Add(sm.cfg.AccessTTL),
+		AccessExpiresAt:  now.Add(accessTTL),
 		RefreshExpiresAt: refreshExp,
 		AuthTime:         res.Session.AuthTime,
 		AMR:              slices.Clone(res.Session.AMR),
@@ -414,10 +454,8 @@ func (sm *SessionManager) Reauth(ctx context.Context, principal *Principal, amr 
 		sessionType = sm.cfg.DefaultSessionType
 	}
 	jti := uuid.New().String()
-	if sm.cfg.Allowlist != nil {
-		if err := sm.cfg.Allowlist.Allow(ctx, jti, principal.Subject, sm.cfg.AccessTTL); err != nil {
-			return nil, err
-		}
+	if err := sm.allowToken(ctx, jti, principal.Subject, principal.SessionID, sm.cfg.AccessTTL); err != nil {
+		return nil, err
 	}
 	accessTok, err := sm.mintAccessToken(now, sm.cfg.AccessTTL, principal.SessionID, jti, principal.Subject, sessionType, now, amr, principal.Impersonator, principal.Roles, principal.Claims)
 	if err != nil {
@@ -442,12 +480,36 @@ func (sm *SessionManager) Reauth(ctx context.Context, principal *Principal, amr 
 	}, nil
 }
 
-func (sm *SessionManager) RevokeSession(ctx context.Context, sessionID, subject, clientIP string) error {
-	if sm.cfg.Store == nil {
+func (sm *SessionManager) allowToken(ctx context.Context, jti, subject, sessionID string, ttl time.Duration) error {
+	if sm.cfg.Allowlist == nil {
 		return nil
 	}
-	if err := sm.cfg.Store.RevokeSession(ctx, sessionID); err != nil {
-		return err
+	if sa, ok := sm.cfg.Allowlist.(SessionTokenAllowlist); ok {
+		return sa.AllowForSession(ctx, jti, subject, sessionID, ttl)
+	}
+	return sm.cfg.Allowlist.Allow(ctx, jti, subject, ttl)
+}
+
+func (sm *SessionManager) RevokeSession(ctx context.Context, sessionID, subject, clientIP string) error {
+	sa, hasSessionAllowlist := sm.cfg.Allowlist.(SessionTokenAllowlist)
+	if sm.cfg.Store == nil && !hasSessionAllowlist {
+		return nil
+	}
+	var storeErr, allowErr error
+	if sm.cfg.Store != nil {
+		storeErr = sm.cfg.Store.RevokeSession(ctx, sessionID)
+	}
+	if hasSessionAllowlist && sessionID != "" {
+		allowErr = sa.RevokeSession(ctx, sessionID)
+	}
+	if storeErr != nil && allowErr != nil {
+		return errors.Join(storeErr, allowErr)
+	}
+	if storeErr != nil {
+		return storeErr
+	}
+	if allowErr != nil {
+		return allowErr
 	}
 	EmitAudit(ctx, sm.cfg.Audit, AuditEvent{
 		Type:      AuditSessionRevoked,
@@ -460,11 +522,25 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, sessionID, subject,
 }
 
 func (sm *SessionManager) RevokeAllSessions(ctx context.Context, subject, clientIP string) error {
-	if sm.cfg.Store == nil {
+	sa, hasSessionAllowlist := sm.cfg.Allowlist.(SessionTokenAllowlist)
+	if sm.cfg.Store == nil && !hasSessionAllowlist {
 		return nil
 	}
-	if err := sm.cfg.Store.RevokeAllSessions(ctx, subject); err != nil {
-		return err
+	var storeErr, allowErr error
+	if sm.cfg.Store != nil {
+		storeErr = sm.cfg.Store.RevokeAllSessions(ctx, subject)
+	}
+	if hasSessionAllowlist && subject != "" {
+		allowErr = sa.RevokeAllForSubject(ctx, subject)
+	}
+	if storeErr != nil && allowErr != nil {
+		return errors.Join(storeErr, allowErr)
+	}
+	if storeErr != nil {
+		return storeErr
+	}
+	if allowErr != nil {
+		return allowErr
 	}
 	EmitAudit(ctx, sm.cfg.Audit, AuditEvent{
 		Type:      AuditSessionsRevokedAll,
@@ -563,17 +639,30 @@ func (sm *SessionManager) ParseAccessToken(tokenStr string) (*Principal, error) 
 	return p, nil
 }
 
-func (sm *SessionManager) extractTokenFromRequest(c *gin.Context) string {
-	if sm.cfg.CookieName != "" {
-		if cookie, err := c.Cookie(sm.cfg.CookieName); err == nil && cookie != "" {
-			return cookie
-		}
-	}
+func extractBearerToken(c *gin.Context) string {
 	header := c.GetHeader("Authorization")
 	if len(header) > 7 && strings.HasPrefix(header, "Bearer ") {
 		return header[7:]
 	}
 	return ""
+}
+
+func appendUniqueToken(tokens []string, tok string) []string {
+	if tok == "" || slices.Contains(tokens, tok) {
+		return tokens
+	}
+	return append(tokens, tok)
+}
+
+func (sm *SessionManager) extractCandidateTokens(c *gin.Context) []string {
+	var tokens []string
+	tokens = appendUniqueToken(tokens, extractBearerToken(c))
+	if sm.cfg.CookieName != "" {
+		if cookie, err := c.Cookie(sm.cfg.CookieName); err == nil {
+			tokens = appendUniqueToken(tokens, cookie)
+		}
+	}
+	return tokens
 }
 
 func (sm *SessionManager) SetAccessCookie(c *gin.Context, token string, maxAge int) {
@@ -589,8 +678,18 @@ func (sm *SessionManager) ClearAccessCookie(c *gin.Context) {
 }
 
 func (sm *SessionManager) Authenticate(c *gin.Context) (model.User, error) {
-	tokenStr := sm.extractTokenFromRequest(c)
-	return sm.authenticateToken(c, tokenStr)
+	for _, tok := range sm.extractCandidateTokens(c) {
+		u, err := sm.authenticateToken(c, tok)
+		if err != nil {
+			WithPrincipal(c, nil)
+			return nil, err
+		}
+		if u != nil {
+			return u, nil
+		}
+		WithPrincipal(c, nil)
+	}
+	return nil, nil
 }
 
 func (sm *SessionManager) authenticateToken(c *gin.Context, tokenStr string) (model.User, error) {

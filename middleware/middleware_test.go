@@ -17,6 +17,7 @@ func init() {
 
 func resetGlobals() {
 	EmitErrorFunc = nil
+	EmitContextErrorFunc = nil
 }
 
 // --- CORS Tests ---
@@ -472,20 +473,37 @@ func TestCORS_ReleaseModeWildcardNeverAllowsCredentials(t *testing.T) {
 }
 
 func TestScrubHeaders(t *testing.T) {
+	sensitiveHeadersMu.Lock()
+	saved := make(map[string]struct{}, len(sensitiveHeaders))
+	for k := range sensitiveHeaders {
+		saved[k] = struct{}{}
+	}
+	sensitiveHeadersMu.Unlock()
+	defer func() {
+		sensitiveHeadersMu.Lock()
+		sensitiveHeaders = saved
+		sensitiveHeadersMu.Unlock()
+	}()
+
 	in := http.Header{
-		"Authorization":        {"Bearer secret"},
-		"Cookie":               {"session=abc"},
-		"Set-Cookie":           {"session=xyz"},
-		"X-Api-Key":            {"k1"},
-		"X-Mtn-Client-Secret":  {"s1"},
-		"X-Mtn-Internal-Token": {"t1"},
-		"X-Mtn-Edge":           {"e1"},
-		"Content-Type":         {"application/json"},
-		"X-Request-Id":         {"req-123"},
+		"Authorization":       {"Bearer secret"},
+		"Proxy-Authorization": {"Basic proxy"},
+		"Cookie":              {"session=abc"},
+		"Set-Cookie":          {"session=xyz"},
+		"X-Api-Key":           {"k1"},
+		"X-Custom-Global":     {"g1"},
+		"X-Custom-Call":       {"c1"},
+		"Content-Type":        {"application/json"},
+		"X-Request-Id":        {"req-123"},
 	}
 
-	out := ScrubHeaders(in)
-	for _, sensitive := range []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Mtn-Client-Secret", "X-Mtn-Internal-Token", "X-Mtn-Edge"} {
+	if IsSensitiveHeader("X-Custom-Global") {
+		t.Fatal("X-Custom-Global should not be sensitive by default")
+	}
+	ExtraSensitiveHeaders([]string{"X-Custom-Global"})
+
+	out := ScrubHeaders(in, "X-Custom-Call")
+	for _, sensitive := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Custom-Global"} {
 		if !IsSensitiveHeader(sensitive) {
 			t.Errorf("expected IsSensitiveHeader(%q) == true", sensitive)
 		}
@@ -493,10 +511,59 @@ func TestScrubHeaders(t *testing.T) {
 			t.Errorf("expected %s to be stripped from ScrubHeaders output", sensitive)
 		}
 	}
+	if out.Get("X-Custom-Call") != "" {
+		t.Error("expected per-call extra sensitive header X-Custom-Call to be stripped")
+	}
+	if IsSensitiveHeader("X-Custom-Call") {
+		t.Error("per-call extra header must not mutate global sensitiveHeaders")
+	}
 	if out.Get("Content-Type") != "application/json" || out.Get("X-Request-Id") != "req-123" {
 		t.Fatalf("non-sensitive headers were not preserved: %+v", out)
 	}
 	if in.Get("Authorization") != "Bearer secret" {
 		t.Fatal("ScrubHeaders must not mutate input headers")
+	}
+}
+
+func TestErrorCollector_Skips4xxAndEmits5xxWithContext(t *testing.T) {
+	resetGlobals()
+	defer resetGlobals()
+
+	var plainErrs []error
+	var ctxPaths []string
+	EmitErrorFunc = func(err error) { plainErrs = append(plainErrs, err) }
+	EmitContextErrorFunc = func(c *gin.Context, _ error) { ctxPaths = append(ctxPaths, c.Request.URL.Path) }
+
+	engine := gin.New()
+	engine.Use(Recovery())
+	engine.Use(ErrorCollector())
+	engine.GET("/client-err", func(c *gin.Context) {
+		_ = c.Error(http.ErrAbortHandler)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "bad"})
+	})
+	engine.GET("/server-err", func(c *gin.Context) {
+		_ = c.Error(http.ErrAbortHandler)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "boom"})
+	})
+	engine.GET("/panic", func(_ *gin.Context) {
+		panic("kaboom")
+	})
+
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/client-err", nil))
+	if len(plainErrs) != 0 || len(ctxPaths) != 0 {
+		t.Fatalf("expected 4xx Gin errors skipped, got plain=%d ctx=%v", len(plainErrs), ctxPaths)
+	}
+
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/server-err", nil))
+	if len(plainErrs) != 1 || len(ctxPaths) != 1 || ctxPaths[0] != "/server-err" {
+		t.Fatalf("expected 5xx emitted to both handlers, got plain=%d ctx=%v", len(plainErrs), ctxPaths)
+	}
+
+	w3 := httptest.NewRecorder()
+	engine.ServeHTTP(w3, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	if len(plainErrs) != 2 || len(ctxPaths) != 2 || ctxPaths[1] != "/panic" {
+		t.Fatalf("expected panic emitted to both handlers, got plain=%d ctx=%v", len(plainErrs), ctxPaths)
 	}
 }

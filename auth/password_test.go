@@ -99,3 +99,30 @@ func TestPasswordHasher_Argon2idBcryptTransitionAndHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestPasswordHasher_DecoyAlgorithmAndTooLongMessage(t *testing.T) {
+	if _, err := NewPasswordHasher(PasswordHasherConfig{DecoyAlgorithm: "bogus"}); err == nil {
+		t.Fatal("expected error for unsupported DecoyAlgorithm")
+	}
+	h, err := NewPasswordHasher(PasswordHasherConfig{
+		Algorithm:      PasswordAlgArgon2id,
+		DecoyAlgorithm: PasswordAlgBcrypt,
+		BcryptCost:     bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatalf("NewPasswordHasher with bcrypt decoy: %v", err)
+	}
+	if len(h.bcryptDecoy) == 0 {
+		t.Fatal("expected bcryptDecoy precomputed when DecoyAlgorithm is bcrypt")
+	}
+	if _, err := h.Verify("short-pass", ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for short decoy verify, got %v", err)
+	}
+	longPass := strings.Repeat("a", 128)
+	if _, err := h.Verify(longPass, ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for >72B decoy verify, got %v", err)
+	}
+	if strings.Contains(ErrPasswordTooLong.Message, "72") {
+		t.Fatalf("ErrPasswordTooLong.Message must not hardcode 72 bytes: %q", ErrPasswordTooLong.Message)
+	}
+}

@@ -7,13 +7,13 @@ import (
 	"github.com/sevenitynet/octanox/errors"
 )
 
-// EmitErrorFunc is a function variable for emitting errors.
-// This is set by the root octanox package during initialization.
+// EmitErrorFunc emits unhandled middleware errors; wired by the root octanox package.
 var EmitErrorFunc func(error)
 
-// Recovery returns a middleware that recovers from panics.
-// It handles FailedRequest panics specially, returning the status and message.
-// Other panics are logged and return 500.
+// EmitContextErrorFunc emits unhandled middleware errors with their Gin context; wired by the root octanox package.
+var EmitContextErrorFunc func(*gin.Context, error)
+
+// Recovery recovers from panics, writing FailedRequest statuses directly and emitting unexpected panics as 500s.
 func Recovery() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
@@ -27,6 +27,9 @@ func Recovery() gin.HandlerFunc {
 				wrappedErr := errors.Error(fmt.Errorf("internal REST Server Error: %v", err))
 				if EmitErrorFunc != nil {
 					EmitErrorFunc(wrappedErr)
+				}
+				if EmitContextErrorFunc != nil {
+					EmitContextErrorFunc(c, wrappedErr)
 				}
 
 				c.JSON(500, gin.H{"error": "Internal Server Error"})

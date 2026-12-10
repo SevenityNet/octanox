@@ -222,7 +222,8 @@ func (s *Service) CompleteCallback(ctx context.Context, c *gin.Context, provider
 			_, _ = s.cfg.StateStore.Pop(ctx, stateKey(ModeLogin, state))
 			_, _ = s.cfg.StateStore.Pop(ctx, stateKey(ModeLink, state))
 		}
-		return nil, auth.ErrUnauthorized.WithMessage("OAuth authorization denied: " + errParam)
+		code := sanitizeOAuthError(errParam)
+		return nil, auth.ErrUnauthorized.WithMessage("OAuth authorization denied").WithDetails(map[string]any{"oauth_error": code})
 	}
 	code := c.Query("code")
 	if !cookieMatches || code == "" {
@@ -380,6 +381,23 @@ func (s *Service) cookiePath(provider ProviderConfig) string {
 func (s *Service) setStateCookie(c *gin.Context, provider ProviderConfig, val string, maxAge int) {
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(s.cfg.StateCookieName, val, maxAge, s.cookiePath(provider), s.cfg.CookieDomain, s.cfg.CookieSecure, true)
+}
+
+var knownOAuthErrors = map[string]string{
+	"access_denied":             "access_denied",
+	"invalid_request":           "invalid_request",
+	"unauthorized_client":       "unauthorized_client",
+	"unsupported_response_type": "unsupported_response_type",
+	"invalid_scope":             "invalid_scope",
+	"server_error":              "server_error",
+	"temporarily_unavailable":   "temporarily_unavailable",
+}
+
+func sanitizeOAuthError(raw string) string {
+	if code, ok := knownOAuthErrors[raw]; ok {
+		return code
+	}
+	return "provider_error"
 }
 
 func stateKey(mode Mode, state string) string {

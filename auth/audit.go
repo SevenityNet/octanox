@@ -16,6 +16,7 @@ const (
 	AuditReauthSuccess      = "reauth_success"
 	AuditDeviceApproved     = "device_approved"
 	AuditCredentialCloned   = "credential_cloned"
+	AuditCredentialCorrupt  = "credential_corrupt"
 	AuditPasswordChanged    = "password_changed"
 	AuditSocialLinked       = "social_linked"
 )

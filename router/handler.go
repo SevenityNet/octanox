@@ -27,6 +27,14 @@ var (
 	ErrorWriterFunc func(c *gin.Context, err error)
 )
 
+func writeError(c *gin.Context, err error) {
+	if ErrorWriterFunc != nil {
+		ErrorWriterFunc(c, err)
+		return
+	}
+	auth.DefaultErrorWriter(c, err)
+}
+
 // WrapHandler wraps the gin context and the handler function to call the handler function with the correct parameters and handle the response.
 func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, authenticated bool, roles []string) {
 	var user model.User
@@ -35,11 +43,7 @@ func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, au
 		if err != nil {
 			var authErr *auth.AuthError
 			if errors.As(err, &authErr) {
-				if ErrorWriterFunc != nil {
-					ErrorWriterFunc(c, err)
-				} else {
-					auth.DefaultErrorWriter(c, err)
-				}
+				writeError(c, err)
 				return
 			}
 			panic(err)
@@ -47,7 +51,7 @@ func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, au
 
 		if authenticated {
 			if usr == nil {
-				c.JSON(401, gin.H{"error": "unauthorized"})
+				writeError(c, auth.ErrUnauthorized)
 				return
 			}
 		}
@@ -65,7 +69,7 @@ func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, au
 				}
 
 				if !hasRequiredRole {
-					c.JSON(403, gin.H{"error": "forbidden"})
+					writeError(c, auth.ErrForbidden)
 					return
 				}
 			}
@@ -89,8 +93,13 @@ func WrapHandler(c *gin.Context, reqType reflect.Type, handler reflect.Value, au
 		return
 	}
 
-	if _, ok := res.(error); ok {
-		panic(res)
+	if err, ok := res.(error); ok {
+		var authErr *auth.AuthError
+		if errors.As(err, &authErr) {
+			writeError(c, err)
+			return
+		}
+		panic(err)
 	}
 
 	// Serialize the response if a serializer is available

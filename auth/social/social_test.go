@@ -252,4 +252,23 @@ func TestSocialLoginLinkAndGuards(t *testing.T) {
 	if _, err := svc.CompleteCallback(context.Background(), c502Cb, "discord"); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("non-200 userinfo: got %v, want ErrUnauthorized", err)
 	}
+
+	// Known RFC 6749 error param maps to fixed code in Details without reflecting raw text into Message.
+	knownReq := httptest.NewRequest(http.MethodGet, "/v1/auth/discord/callback?error=access_denied", nil)
+	cKnown, _ := newGinContextForRequest(knownReq)
+	_, err = svc.CompleteCallback(context.Background(), cKnown, "discord")
+	var knownAE *auth.AuthError
+	if !errors.As(err, &knownAE) || knownAE.Message != "OAuth authorization denied" || knownAE.Details["oauth_error"] != "access_denied" {
+		t.Fatalf("unexpected known error mapping: %+v", knownAE)
+	}
+
+	// Unknown error param maps to "provider_error" and never leaks raw query text into Message or Details.
+	rawInject := "evil<script>alert(1)</script>"
+	unkReq := httptest.NewRequest(http.MethodGet, "/v1/auth/discord/callback?error="+url.QueryEscape(rawInject), nil)
+	cUnk, _ := newGinContextForRequest(unkReq)
+	_, err = svc.CompleteCallback(context.Background(), cUnk, "discord")
+	var unkAE *auth.AuthError
+	if !errors.As(err, &unkAE) || unkAE.Details["oauth_error"] != "provider_error" || strings.Contains(unkAE.Message, rawInject) {
+		t.Fatalf("raw error param must not be reflected: %+v", unkAE)
+	}
 }

@@ -219,20 +219,40 @@ func (s *Service) BeginRegistration(ctx context.Context, subject, userName, disp
 		return "", nil, ErrUserHandleTooLong
 	}
 
+	// Best-effort exclusion load so a corrupt row cannot block recovery registration; FinishRegistration still rejects duplicates.
+	var excludeList []protocol.CredentialDescriptor
+	if records, err := s.cfg.Store.LoadCredentialsForAssertion(ctx, subject, ""); err == nil {
+		existing, _ := s.decryptActiveCredentials(ctx, subject, records)
+		excludeList = make([]protocol.CredentialDescriptor, 0, len(existing))
+		for _, cred := range existing {
+			if len(cred.ID) == 0 {
+				continue
+			}
+			excludeList = append(excludeList, protocol.CredentialDescriptor{
+				Type:         protocol.PublicKeyCredentialType,
+				CredentialID: slices.Clone(cred.ID),
+				Transport:    slices.Clone(cred.Transport),
+			})
+		}
+	}
+
 	user := &ceremonyUser{
 		id:          handle,
 		name:        userName,
 		displayName: displayName,
 	}
 	// Apply AuthenticatorSelection before ResidentKeyRequirement so UV is preserved alongside resident key flags.
-	options, session, err := s.wa.BeginRegistration(
-		user,
+	regOpts := []webauthn.RegistrationOption{
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			UserVerification: s.cfg.RegisterUV,
 		}),
 		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
 		webauthn.WithCredentialParameters(PQCCredentialParameters()),
-	)
+	}
+	if len(excludeList) > 0 {
+		regOpts = append(regOpts, webauthn.WithExclusions(excludeList))
+	}
+	options, session, err := s.wa.BeginRegistration(user, regOpts...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -342,10 +362,7 @@ func (s *Service) FinishDiscoverableLogin(ctx context.Context, state string, res
 	if err != nil {
 		return nil, err
 	}
-	allowed, byHash, err := s.decryptActiveCredentials(records)
-	if err != nil {
-		return nil, err
-	}
+	allowed, byHash := s.decryptActiveCredentials(ctx, subject, records)
 	if len(allowed) == 0 {
 		return nil, ErrNoCredentials
 	}
@@ -391,10 +408,7 @@ func (s *Service) Begin2FA(ctx context.Context, subject string) (string, *protoc
 	if err != nil {
 		return "", nil, err
 	}
-	allowed, _, err := s.decryptActiveCredentials(records)
-	if err != nil {
-		return "", nil, err
-	}
+	allowed, _ := s.decryptActiveCredentials(ctx, subject, records)
 	if len(allowed) == 0 {
 		return "", nil, ErrNoCredentials
 	}
@@ -448,10 +462,7 @@ func (s *Service) Finish2FA(ctx context.Context, state, expectedSubject string, 
 	if err != nil {
 		return "", err
 	}
-	allowed, byHash, err := s.decryptActiveCredentials(records)
-	if err != nil {
-		return "", err
-	}
+	allowed, byHash := s.decryptActiveCredentials(ctx, expectedSubject, records)
 	if len(allowed) == 0 {
 		return "", ErrNoCredentials
 	}
@@ -559,7 +570,7 @@ func (s *Service) popCeremony(ctx context.Context, key string) (*ceremonyState, 
 	return &entry, nil
 }
 
-func (s *Service) decryptActiveCredentials(records []CredentialRecord) ([]webauthn.Credential, map[string]CredentialRecord, error) {
+func (s *Service) decryptActiveCredentials(ctx context.Context, subject string, records []CredentialRecord) ([]webauthn.Credential, map[string]CredentialRecord) {
 	allowed := make([]webauthn.Credential, 0, len(records))
 	byHash := make(map[string]CredentialRecord, len(records))
 	for _, rec := range records {
@@ -570,13 +581,35 @@ func (s *Service) decryptActiveCredentials(records []CredentialRecord) ([]webaut
 		if s.cfg.SecretBox != nil {
 			dec, err := s.cfg.SecretBox.Decrypt(rec.EncryptedData)
 			if err != nil {
-				return nil, nil, err
+				auth.EmitAudit(ctx, s.cfg.Audit, auth.AuditEvent{
+					Type:      auth.AuditCredentialCorrupt,
+					Timestamp: s.now(),
+					Subject:   subject,
+					Method:    "webauthn",
+					Reason:    "decrypt_failed",
+					Meta: map[string]any{
+						"credential_id":      rec.ID,
+						"credential_id_hash": rec.CredentialIDHash,
+					},
+				})
+				continue
 			}
 			plain = dec
 		}
 		var cred webauthn.Credential
 		if err := json.Unmarshal([]byte(plain), &cred); err != nil {
-			return nil, nil, err
+			auth.EmitAudit(ctx, s.cfg.Audit, auth.AuditEvent{
+				Type:      auth.AuditCredentialCorrupt,
+				Timestamp: s.now(),
+				Subject:   subject,
+				Method:    "webauthn",
+				Reason:    "unmarshal_failed",
+				Meta: map[string]any{
+					"credential_id":      rec.ID,
+					"credential_id_hash": rec.CredentialIDHash,
+				},
+			})
+			continue
 		}
 		if rec.SignCount > cred.Authenticator.SignCount {
 			cred.Authenticator.SignCount = rec.SignCount
@@ -588,7 +621,7 @@ func (s *Service) decryptActiveCredentials(records []CredentialRecord) ([]webaut
 		allowed = append(allowed, cred)
 		byHash[hash] = rec
 	}
-	return allowed, byHash, nil
+	return allowed, byHash
 }
 
 func (s *Service) persistAssertionResult(ctx context.Context, subject string, updated *webauthn.Credential, byHash map[string]CredentialRecord) (CredentialRecord, error) {

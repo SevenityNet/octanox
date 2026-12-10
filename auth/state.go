@@ -12,6 +12,12 @@ type OAuthStateStore interface {
 	Pop(ctx context.Context, key string) (string, error)
 }
 
+// ReadableStateStore extends OAuthStateStore with a non-destructive read for polling flows.
+type ReadableStateStore interface {
+	OAuthStateStore
+	Get(ctx context.Context, key string) (string, error)
+}
+
 type stateEntry struct {
 	value     string
 	expiresAt time.Time
@@ -68,6 +74,22 @@ func (s *MemoryStateStore) Set(_ context.Context, key, value string, ttl time.Du
 		expiresAt: now.Add(ttl),
 	}
 	return nil
+}
+
+func (s *MemoryStateStore) Get(_ context.Context, key string) (string, error) {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.m[key]
+	if !ok {
+		return "", nil
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(s.m, key)
+		return "", nil
+	}
+	return entry.value, nil
 }
 
 func (s *MemoryStateStore) Pop(_ context.Context, key string) (string, error) {
@@ -128,3 +150,29 @@ func (s *FuncStateStore) Set(ctx context.Context, key, value string, ttl time.Du
 func (s *FuncStateStore) Pop(ctx context.Context, key string) (string, error) {
 	return s.popFn(ctx, key)
 }
+
+// ReadableFuncStateStore adapts set/get/pop functions into a ReadableStateStore.
+type ReadableFuncStateStore struct {
+	*FuncStateStore
+	getFn func(ctx context.Context, key string) (string, error)
+}
+
+func NewReadableFuncStateStore(
+	setFn func(ctx context.Context, key, value string, ttl time.Duration) error,
+	getFn func(ctx context.Context, key string) (string, error),
+	popFn func(ctx context.Context, key string) (string, error),
+) *ReadableFuncStateStore {
+	return &ReadableFuncStateStore{
+		FuncStateStore: NewFuncStateStore(setFn, popFn),
+		getFn:          getFn,
+	}
+}
+
+func (s *ReadableFuncStateStore) Get(ctx context.Context, key string) (string, error) {
+	return s.getFn(ctx, key)
+}
+
+var (
+	_ ReadableStateStore = (*MemoryStateStore)(nil)
+	_ ReadableStateStore = (*ReadableFuncStateStore)(nil)
+)

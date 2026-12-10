@@ -411,3 +411,70 @@ func TestWrapHandler_AuthErrorAndPublicStaleCookie(t *testing.T) {
 		t.Fatal("expected unexpected non-AuthError to panic for 500 recovery")
 	}
 }
+
+func TestWrapHandler_HandlerAuthErrorAnd401_403RouteToErrorWriter(t *testing.T) {
+	resetGlobals()
+	defer resetGlobals()
+
+	var written []error
+	ErrorWriterFunc = func(c *gin.Context, err error) {
+		written = append(written, err)
+		auth.DefaultErrorWriter(c, err)
+	}
+
+	// Handler returning *auth.AuthError routes through ErrorWriter instead of panicking.
+	w1 := httptest.NewRecorder()
+	c1, _ := gin.CreateTestContext(w1)
+	c1.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
+	errHandler := reflect.ValueOf(func(_ *testRequest) any {
+		return auth.ErrRateLimited.WithRetryAfter(30 * time.Second)
+	})
+	WrapHandler(c1, reflect.TypeOf(testRequest{}), errHandler, false, nil)
+	if w1.Code != http.StatusTooManyRequests || w1.Header().Get("Retry-After") != "30" || len(written) != 1 {
+		t.Fatalf("expected handler *AuthError routed to ErrorWriter, got code=%d retry=%q written=%d", w1.Code, w1.Header().Get("Retry-After"), len(written))
+	}
+
+	// Handler returning plain non-AuthError still panics.
+	wPlain := httptest.NewRecorder()
+	cPlain, _ := gin.CreateTestContext(wPlain)
+	cPlain.Request = httptest.NewRequest(http.MethodGet, "/test", nil)
+	plainErrHandler := reflect.ValueOf(func(_ *testRequest) any {
+		return errors.New("unexpected failure")
+	})
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		WrapHandler(cPlain, reflect.TypeOf(testRequest{}), plainErrHandler, false, nil)
+	}()
+	if !didPanic {
+		t.Fatal("expected non-AuthError handler return to panic")
+	}
+
+	// 401 and 403 route through ErrorWriterFunc.
+	HasAuthenticatorFunc = func() bool { return true }
+	AuthenticateFunc = func(_ *gin.Context) (model.User, error) { return nil, nil }
+	okHandler := reflect.ValueOf(func(_ *testRequest) testResponse { return testResponse{Message: "ok"} })
+
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest(http.MethodGet, "/protected", nil)
+	WrapHandler(c2, reflect.TypeOf(testRequest{}), okHandler, true, nil)
+	if w2.Code != http.StatusUnauthorized || len(written) != 2 || !errors.Is(written[1], auth.ErrUnauthorized) {
+		t.Fatalf("expected 401 routed to ErrorWriter, got code=%d written=%v", w2.Code, written)
+	}
+
+	AuthenticateFunc = func(_ *gin.Context) (model.User, error) {
+		return &mockUser{id: uuid.New(), roles: []string{"user"}}, nil
+	}
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	c3.Request = httptest.NewRequest(http.MethodGet, "/admin", nil)
+	WrapHandler(c3, reflect.TypeOf(testRequest{}), okHandler, true, []string{"admin"})
+	if w3.Code != http.StatusForbidden || len(written) != 3 || !errors.Is(written[2], auth.ErrForbidden) {
+		t.Fatalf("expected 403 routed to ErrorWriter, got code=%d written=%v", w3.Code, written)
+	}
+}

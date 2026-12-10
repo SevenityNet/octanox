@@ -279,3 +279,154 @@ func TestDeviceRateLimitReservedBeforeLookup(t *testing.T) {
 		t.Fatalf("rate-limited ApprovePull still queried StateStore.Pop (before=%d after=%d)", popsBefore, store.pops.Load())
 	}
 }
+
+type countingReadableStateStore struct {
+	inner *auth.MemoryStateStore
+	gets  atomic.Int64
+	pops  atomic.Int64
+}
+
+func (c *countingReadableStateStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return c.inner.Set(ctx, key, value, ttl)
+}
+
+func (c *countingReadableStateStore) Get(ctx context.Context, key string) (string, error) {
+	c.gets.Add(1)
+	return c.inner.Get(ctx, key)
+}
+
+func (c *countingReadableStateStore) Pop(ctx context.Context, key string) (string, error) {
+	c.pops.Add(1)
+	return c.inner.Pop(ctx, key)
+}
+
+type capturingSessionStore struct {
+	mu      sync.Mutex
+	records []auth.SessionRecord
+}
+
+func (s *capturingSessionStore) CreateSession(_ context.Context, rec auth.SessionRecord, _ string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, rec)
+	return "sid-" + rec.Subject, nil
+}
+func (s *capturingSessionStore) RotateSession(_ context.Context, _ string, _ time.Time, _ string, _ time.Duration) (*auth.RotateResult, error) {
+	return nil, nil
+}
+func (s *capturingSessionStore) ValidateSession(_ context.Context, p *auth.Principal, _ time.Time) (*auth.Principal, error) {
+	return p, nil
+}
+func (s *capturingSessionStore) RevokeSession(_ context.Context, _ string) error { return nil }
+func (s *capturingSessionStore) RevokeAllSessions(_ context.Context, _ string) error {
+	return nil
+}
+func (s *capturingSessionStore) UpdateAuthTime(_ context.Context, _ string, _ time.Time, _ []string) error {
+	return nil
+}
+
+func TestDeviceReadableStoreCustomFormatAndMeta(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	mem := auth.NewMemoryStateStore()
+	rStore := &countingReadableStateStore{inner: mem}
+	rl := auth.NewMemoryRateLimiter()
+	rl.Now = nowFn
+	sessStore := &capturingSessionStore{}
+	sm, err := auth.NewSessionManager(auth.SessionConfig{
+		AccessSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Store:        sessStore,
+		Now:          nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	pipe, err := auth.NewPipeline(auth.PipelineConfig{
+		SessionManager: sm,
+		StateStore:     rStore,
+		RateLimiter:    rl,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+
+	// Invalid UserCodeFormat configurations must be rejected.
+	if _, err := NewService(Config{StateStore: rStore, RateLimiter: rl, Pipeline: pipe, UserCodeFormat: UserCodeFormat{Alphabet: "A", Length: 6}}); err == nil {
+		t.Fatal("expected error for 1-char alphabet")
+	}
+	if _, err := NewService(Config{StateStore: rStore, RateLimiter: rl, Pipeline: pipe, UserCodeFormat: UserCodeFormat{Alphabet: "0123456789", Length: 3}}); err == nil {
+		t.Fatal("expected error for length < 4")
+	}
+
+	svc, err := NewService(Config{
+		StateStore:  rStore,
+		RateLimiter: rl,
+		Pipeline:    pipe,
+		UserCodeFormat: UserCodeFormat{
+			Alphabet:  "0123456789",
+			Length:    6,
+			GroupSize: 3,
+			Separator: " ",
+		},
+		Now: nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	ctx := context.Background()
+	start, err := svc.StartPullWithMeta(ctx, "native", "bind-1", map[string]any{"device_name": "MacBook"})
+	if err != nil {
+		t.Fatalf("StartPullWithMeta: %v", err)
+	}
+	if len(start.UserCode) != 7 || start.UserCode[3] != ' ' {
+		t.Fatalf("expected 3+1+3 custom user code, got %q", start.UserCode)
+	}
+
+	// Pending poll on ReadableStateStore must use Get and never Pop the pending key.
+	popsBefore := rStore.pops.Load()
+	res, err := svc.PollPull(ctx, start.DeviceCode, "bind-1", "203.0.113.1")
+	if err != nil || res.Status != PollPending {
+		t.Fatalf("pending poll: got (%+v, %v)", res, err)
+	}
+	if rStore.gets.Load() != 1 {
+		t.Fatalf("expected 1 non-destructive Get call, got %d", rStore.gets.Load())
+	}
+	// Only the approved-key check pops once; pending key itself is not popped+re-set.
+	if rStore.pops.Load()-popsBefore != 1 {
+		t.Fatalf("expected only approved-key Pop (1), got %d pops", rStore.pops.Load()-popsBefore)
+	}
+
+	approver := &auth.Principal{Subject: "u-meta", AuthTime: now}
+	if err := svc.ApprovePull(ctx, strings.ReplaceAll(start.UserCode, " ", ""), approver, 5*time.Minute, "198.51.100.1"); err != nil {
+		t.Fatalf("ApprovePull: %v", err)
+	}
+	res2, err := svc.PollPull(ctx, start.DeviceCode, "bind-1", "203.0.113.1")
+	if err != nil || res2.Status != PollApproved {
+		t.Fatalf("approved poll: got (%+v, %v)", res2, err)
+	}
+	if len(sessStore.records) != 1 {
+		t.Fatalf("expected 1 session record, got %d", len(sessStore.records))
+	}
+	extraMap, ok := sessStore.records[0].Extra.(map[string]any)
+	if !ok || extraMap["device_name"] != "MacBook" {
+		t.Fatalf("expected pull meta in SessionRecord.Extra, got %#v", sessStore.records[0].Extra)
+	}
+
+	// CreateHandoffWithMeta delivers meta into SessionRecord.Extra.
+	hc, err := svc.CreateHandoffWithMeta(ctx, approver, 5*time.Minute, "native", "198.51.100.1", map[string]any{"os": "linux"})
+	if err != nil {
+		t.Fatalf("CreateHandoffWithMeta: %v", err)
+	}
+	if _, err := svc.RedeemHandoff(ctx, hc.Code, "203.0.113.2", "CLI/1.0"); err != nil {
+		t.Fatalf("RedeemHandoff: %v", err)
+	}
+	if len(sessStore.records) != 2 {
+		t.Fatalf("expected 2 session records, got %d", len(sessStore.records))
+	}
+	extraMap2, ok := sessStore.records[1].Extra.(map[string]any)
+	if !ok || extraMap2["os"] != "linux" {
+		t.Fatalf("expected handoff meta in SessionRecord.Extra, got %#v", sessStore.records[1].Extra)
+	}
+}

@@ -91,7 +91,7 @@ var (
 	ErrBanned                = &AuthError{Code: "account_banned", Status: http.StatusForbidden, Message: "Account is banned"}
 	ErrNotActivated          = &AuthError{Code: "account_not_activated", Status: http.StatusForbidden, Message: "Account is not activated"}
 	ErrInvalidCredentials    = &AuthError{Code: "invalid_credentials", Status: http.StatusUnauthorized, Message: "Invalid credentials"}
-	ErrPasswordTooLong       = &AuthError{Code: "password_too_long", Status: http.StatusBadRequest, Message: "Password exceeds maximum length of 72 bytes"}
+	ErrPasswordTooLong       = &AuthError{Code: "password_too_long", Status: http.StatusBadRequest, Message: "Password exceeds maximum length"}
 	ErrWeakPassword          = &AuthError{Code: "weak_password", Status: http.StatusBadRequest, Message: "Password does not meet security requirements"}
 	ErrRateLimited           = &AuthError{Code: "rate_limited", Status: http.StatusTooManyRequests, Message: "Too many requests"}
 	ErrMFARequired           = &AuthError{Code: "mfa_required", Status: http.StatusForbidden, Message: "Multi-factor authentication required"}

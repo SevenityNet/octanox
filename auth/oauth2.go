@@ -125,33 +125,36 @@ func (a *OAuth2BearerAuthenticator) UsesCookies() bool {
 	return a.useCookies
 }
 
-// Authenticate extracts and validates the JWT token from cookie or Authorization header.
+// Authenticate extracts and validates the JWT token from Authorization header or cookies without letting a stale cookie shadow a valid Bearer token.
 func (a *OAuth2BearerAuthenticator) Authenticate(c *gin.Context) (model.User, error) {
-	var tokenString string
-
-	// If cookie auth is enabled, check cookie first
-	if a.useCookies {
-		if cookie, err := c.Cookie(a.cookieName); err == nil && cookie != "" {
-			tokenString = cookie
+	var candidates []string
+	candidates = appendUniqueToken(candidates, extractBearerToken(c))
+	if a.useCookies && a.cookieName != "" {
+		if cookie, err := c.Cookie(a.cookieName); err == nil {
+			candidates = appendUniqueToken(candidates, cookie)
+		}
+	}
+	if a.sessionManager != nil && a.sessionManager.cfg.CookieName != "" && a.sessionManager.cfg.CookieName != a.cookieName {
+		if cookie, err := c.Cookie(a.sessionManager.cfg.CookieName); err == nil {
+			candidates = appendUniqueToken(candidates, cookie)
 		}
 	}
 
-	// Fall back to Authorization header (for API clients and backwards compatibility)
-	if tokenString == "" {
-		header := c.GetHeader("Authorization")
-		if header != "" && len(header) > 7 && strings.HasPrefix(header, "Bearer ") {
-			tokenString = header[7:]
+	for _, tokenString := range candidates {
+		u, err := a.authenticateCandidate(c, tokenString)
+		if err != nil {
+			WithPrincipal(c, nil)
+			return nil, err
 		}
+		if u != nil {
+			return u, nil
+		}
+		WithPrincipal(c, nil)
 	}
+	return nil, nil
+}
 
-	if tokenString == "" && a.sessionManager != nil {
-		tokenString = a.sessionManager.extractTokenFromRequest(c)
-	}
-
-	if tokenString == "" {
-		return nil, nil
-	}
-
+func (a *OAuth2BearerAuthenticator) authenticateCandidate(c *gin.Context, tokenString string) (model.User, error) {
 	if a.sessionManager != nil {
 		u, err := a.sessionManager.authenticateToken(c, tokenString)
 		if err != nil || u == nil {
@@ -166,7 +169,6 @@ func (a *OAuth2BearerAuthenticator) Authenticate(c *gin.Context) (model.User, er
 		}
 		userID, err := uuid.Parse(principal.Subject)
 		if err != nil {
-			WithPrincipal(c, nil)
 			return nil, nil
 		}
 		var user model.User
@@ -176,7 +178,6 @@ func (a *OAuth2BearerAuthenticator) Authenticate(c *gin.Context) (model.User, er
 			user, err = a.provider.ProvideByID(userID)
 		}
 		if err != nil || user == nil {
-			WithPrincipal(c, nil)
 			return nil, err
 		}
 		principal.Extra = user
@@ -486,10 +487,8 @@ func (a *OAuth2BearerAuthenticator) createToken(ctx context.Context, user model.
 			st = sm.cfg.DefaultSessionType
 		}
 		jti := uuid.New().String()
-		if sm.cfg.Allowlist != nil {
-			if err := sm.cfg.Allowlist.Allow(ctx, jti, user.ID().String(), ttl); err != nil {
-				return "", err
-			}
+		if err := sm.allowToken(ctx, jti, user.ID().String(), sid, ttl); err != nil {
+			return "", err
 		}
 		return sm.mintAccessToken(now, ttl, sid, jti, user.ID().String(), st, now, []string{"oauth"}, "", nil, extraClaims)
 	}

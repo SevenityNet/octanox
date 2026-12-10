@@ -101,7 +101,7 @@ Every auth feature is opt-in and configured in Go code (no forced environment va
 
 ### Sessions & Access JWTs (`octanox/auth`)
 
-`SessionManager` issues short-lived HMAC access JWTs paired with 256-bit random opaque refresh tokens (your `SessionStore` owns hashing and rotation storage).
+`SessionManager` issues short-lived HMAC access JWTs paired with 256-bit random opaque refresh tokens (your `SessionStore` owns hashing and rotation storage). Access token TTLs are capped at the remaining session lifetime. Implement the optional `TypedSessionStore` interface to check allowed session types before refresh rotation, and optional `SessionTokenAllowlist` for per-session and per-subject JTI revocation.
 
 ```go
 sm, err := auth.NewSessionManager(auth.SessionConfig{
@@ -134,7 +134,7 @@ if err == nil && needsRehash {
 }
 ```
 
-Empty `storedHash` runs a timing-equalized decoy work factor matching the configured Argon2id parameters or bcrypt cost. Legacy `HashPassword` / `VerifyPassword` helpers remain available for bcrypt callers.
+Empty `storedHash` runs a timing-equalized decoy work factor matching `DecoyAlgorithm` (defaults to the configured `Algorithm`, supporting bcrypt decoys on Argon2id hashers during migrations). Legacy `HashPassword` / `VerifyPassword` helpers remain available for bcrypt callers.
 
 ### OAuth2 / OIDC Relying Party (`octanox/auth`)
 
@@ -172,10 +172,10 @@ app.Authenticate(&myOAuth2Provider{}).
 
 ### TOTP, WebAuthn/Passkeys, Social, Device, and OIDC Server
 
-- **`octanox/auth/totp`**: Enrollment, verification with single-use replay guard (`ReplayGuard`), and `bch:v1:` hashed backup codes.
-- **`octanox/auth/webauthn`**: Registration, discoverable login, and 2FA proof ceremonies, `PQCCredentialParameters()` (preferring `ML-DSA-65`/`87`/`44` then `ES384`/`ES512` before classical fallbacks), raw 16-byte or legacy user handles, and `CredentialRecord.Algorithm` COSE tracking.
+- **`octanox/auth/totp`**: Enrollment, verification with single-use replay guard (`ReplayGuard`), optional `RateLimiter` for enrollment/disable, and `bch:v1:` / peppered HMAC-SHA256 `bch:v2:` (`BackupCodePepper`) backup codes.
+- **`octanox/auth/webauthn`**: Registration (with `excludeCredentials` for existing credentials), discoverable login, and 2FA proof ceremonies, `PQCCredentialParameters()` (preferring `ML-DSA-65`/`87`/`44` then `ES384`/`ES512` before classical fallbacks), raw 16-byte or legacy user handles, resilient skipping/auditing of corrupt records, and `CredentialRecord.Algorithm` COSE tracking.
 - **`octanox/auth/social`**: Generic OAuth2 social login & account linking (PKCE S256, state cookie binding, `ValidateSafeRedirect`) plus `DiscordPreset`.
-- **`octanox/auth/device`**: Device pull flow (with dedicated poll rate-limit budget) and native/desktop one-time handoff codes with `MaxAuthTime` freshness checks.
+- **`octanox/auth/device`**: Device pull flow (with non-destructive polling on `ReadableStateStore`, configurable `UserCodeFormat`, dedicated poll rate-limit budget, and `StartPullWithMeta`) and native/desktop one-time handoff codes (`CreateHandoffWithMeta`) with `MaxAuthTime` freshness checks.
 - **`octanox/auth/oidcserver`**: Embeddable OIDC Authorization Server with discovery, JWKS, PKCE S256 (with RFC 9700 downgrade rejection), scope preservation, `RS256` / `ES384` / `ML-DSA-65` signing keys, `SecretBox`-encrypted private key storage with `kid` AAD, and automated key rotation.
 
 ### Encryption at Rest (`SecretBox`) & Credentials (`octanox/auth`)
@@ -236,7 +236,7 @@ When both code and environment variables are set, environment variables win so o
 
 ## OAuth2 State Store
 
-By default, OAuth2/social/WebAuthn/OIDC state is stored in an in-memory `MemoryStateStore` with lazy expiry. For multi-instance deployments, plug in an external store implementing `OAuthStateStore`:
+By default, OAuth2/social/WebAuthn/OIDC state is stored in an in-memory `MemoryStateStore` with lazy expiry (implementing `ReadableStateStore` for non-destructive polling). For multi-instance deployments, plug in an external store implementing `OAuthStateStore` or `ReadableStateStore` (`NewReadableFuncStateStore`):
 
 ```go
 store := auth.NewFuncStateStore(
@@ -259,9 +259,13 @@ store := auth.NewFuncStateStore(
 app.ErrorHandler(func(err error) {
 	sentry.CaptureException(err)
 })
+app.ErrorContextHandler(func(c *gin.Context, err error) {
+	// Capture with request context; 4xx Gin errors are filtered by ErrorCollector
+})
+app.ExtraSensitiveHeaders([]string{"X-Internal-Token"})
 ```
 
-In handlers, call `req.Failed(400, "Invalid request")` or return an `*auth.AuthError` (handled uniformly by `router` and `ErrorWriter`). Use `middleware.ScrubHeaders` to strip sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API key headers) before logging or telemetry.
+In handlers, call `req.Failed(400, "Invalid request")` or return an `*auth.AuthError` (handled uniformly by `router` and `ErrorWriter`). Use `middleware.ScrubHeaders` (with optional extra header names or `ExtraSensitiveHeaders`) to strip sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) before logging or telemetry.
 
 ## TypeScript Code Generation
 
@@ -289,7 +293,7 @@ NOX__DRY_RUN=true NOX__CLIENT_DIR=./frontend/src/api go run .
 ```go
 import "github.com/sevenitynet/octanox"
 
-fmt.Println(octanox.Version) // "1.4.0"
+fmt.Println(octanox.Version) // "1.4.1"
 ```
 
 ## License

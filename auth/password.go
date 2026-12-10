@@ -62,14 +62,16 @@ var DefaultArgon2Params = Argon2Params{
 }
 
 type PasswordHasherConfig struct {
-	Algorithm  PasswordAlg
-	Argon2     Argon2Params
-	BcryptCost int
-	MaxBytes   int
+	Algorithm      PasswordAlg
+	DecoyAlgorithm PasswordAlg
+	Argon2         Argon2Params
+	BcryptCost     int
+	MaxBytes       int
 }
 
 type PasswordHasher struct {
 	alg         PasswordAlg
+	decoyAlg    PasswordAlg
 	argon2      Argon2Params
 	bcryptCost  int
 	bcryptDecoy []byte
@@ -83,6 +85,13 @@ func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
 	}
 	if alg != PasswordAlgArgon2id && alg != PasswordAlgBcrypt {
 		return nil, fmt.Errorf("auth: unsupported password algorithm %q", alg)
+	}
+	decoyAlg := cfg.DecoyAlgorithm
+	if decoyAlg == "" {
+		decoyAlg = alg
+	}
+	if decoyAlg != PasswordAlgArgon2id && decoyAlg != PasswordAlgBcrypt {
+		return nil, fmt.Errorf("auth: unsupported decoy password algorithm %q", decoyAlg)
 	}
 
 	p := cfg.Argon2
@@ -135,7 +144,7 @@ func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
 	}
 
 	var bcryptDecoy []byte
-	if alg == PasswordAlgBcrypt {
+	if alg == PasswordAlgBcrypt || decoyAlg == PasswordAlgBcrypt {
 		if cost == DefaultBcryptCost {
 			bcryptDecoy = []byte(DecoyPasswordHash)
 		} else {
@@ -149,6 +158,7 @@ func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
 
 	return &PasswordHasher{
 		alg:         alg,
+		decoyAlg:    decoyAlg,
 		argon2:      p,
 		bcryptCost:  cost,
 		bcryptDecoy: bcryptDecoy,
@@ -199,8 +209,13 @@ func (h *PasswordHasher) Verify(password, storedHash string) (needsRehash bool, 
 		return false, ErrPasswordTooLong
 	}
 	if storedHash == "" {
-		if h.alg == PasswordAlgBcrypt {
-			_ = bcrypt.CompareHashAndPassword(h.bcryptDecoy, []byte(password))
+		if h.decoyAlg == PasswordAlgBcrypt {
+			// Truncate to MaxPasswordBytes so >72B inputs still execute full bcrypt work.
+			pw := password
+			if len(pw) > MaxPasswordBytes {
+				pw = pw[:MaxPasswordBytes]
+			}
+			_ = bcrypt.CompareHashAndPassword(h.bcryptDecoy, []byte(pw))
 		} else {
 			_ = argon2.IDKey([]byte(password), argon2DecoySalt, h.argon2.Iterations, h.argon2.Memory, h.argon2.Parallelism, h.argon2.KeyLength)
 		}

@@ -234,3 +234,88 @@ func TestBackupCodes_FormatsAndLegacy(t *testing.T) {
 		t.Fatal("expected plaintext backup code allowed when AllowPlaintextLegacy is true")
 	}
 }
+
+func TestBackupCodes_PepperAndRateLimiting(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	store := newMemoryTOTPStore()
+	guard := NewMemoryReplayGuard()
+	guard.Now = func() time.Time { return now }
+	rl := auth.NewMemoryRateLimiter()
+	rl.Now = func() time.Time { return now }
+	pepper := []byte("0123456789abcdef0123456789abcdef")
+
+	// Pepper shorter than 32 bytes must be rejected.
+	if _, err := NewService(Config{Issuer: "MTN", Store: store, BackupCodePepper: []byte("short")}); err == nil {
+		t.Fatal("expected error for pepper shorter than 32 bytes")
+	}
+
+	svc, err := NewService(Config{
+		Issuer:           "MTN",
+		Store:            store,
+		ReplayGuard:      guard,
+		BackupCodeCount:  2,
+		BackupCodePepper: pepper,
+		RateLimiter:      rl,
+		RatePolicy:       auth.RatePolicy{Limit: 2, Window: time.Minute, BlockDuration: 5 * time.Minute, FailClosed: true},
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	ctx := context.Background()
+	enr, err := svc.BeginEnroll(ctx, "user-p", "bob@example.com")
+	if err != nil {
+		t.Fatalf("BeginEnroll: %v", err)
+	}
+
+	// VerifyEnroll rate limits after 2 failed attempts.
+	for range 2 {
+		if _, err := svc.VerifyEnroll(ctx, "user-p", "000000"); !errors.Is(err, auth.ErrMFAInvalid) {
+			t.Fatalf("expected ErrMFAInvalid, got %v", err)
+		}
+	}
+	if _, err := svc.VerifyEnroll(ctx, "user-p", "000000"); !errors.Is(err, auth.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on 3rd VerifyEnroll attempt, got %v", err)
+	}
+
+	// Advance past block duration, succeed once, and verify rate-limit counter reset.
+	now = now.Add(6 * time.Minute)
+	validCode, _ := ptotp.GenerateCode(enr.Secret, now)
+	codes, err := svc.VerifyEnroll(ctx, "user-p", validCode)
+	if err != nil {
+		t.Fatalf("VerifyEnroll after block: %v", err)
+	}
+	for _, h := range store.secrets["user-p"].backupCodes {
+		if !strings.HasPrefix(h, backupCodePepperPrefix) {
+			t.Fatalf("expected bch:v2 peppered hash, got %q", h)
+		}
+	}
+
+	// Pepper mismatch rejects bch:v2 while legacy bch:v1 remains compatible.
+	wrongPepper := []byte("fedcba9876543210fedcba9876543210")
+	if VerifyBackupCodeWithPepper(store.secrets["user-p"].backupCodes[0], codes[0], wrongPepper, nil) {
+		t.Fatal("expected wrong pepper to reject bch:v2 hash")
+	}
+	legacyHash, _ := HashBackupCode("LEGACY99")
+	if !VerifyBackupCodeWithPepper(legacyHash, "LEGACY99", pepper, nil) {
+		t.Fatal("expected VerifyBackupCodeWithPepper to remain compatible with bch:v1 hashes")
+	}
+	if err := svc.Verify(ctx, "user-p", auth.MFAFactor{Method: "totp", Code: codes[0]}); err != nil {
+		t.Fatalf("expected Verify to accept bch:v2 backup code, got %v", err)
+	}
+
+	// Disable rate limits after 2 bad attempts, then succeeds after block and resets limit.
+	for range 2 {
+		if err := svc.Disable(ctx, "user-p", "000000"); !errors.Is(err, auth.ErrMFAInvalid) {
+			t.Fatalf("expected ErrMFAInvalid on Disable, got %v", err)
+		}
+	}
+	if err := svc.Disable(ctx, "user-p", "000000"); !errors.Is(err, auth.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on 3rd Disable attempt, got %v", err)
+	}
+	now = now.Add(6 * time.Minute)
+	if err := svc.Disable(ctx, "user-p", codes[1]); err != nil {
+		t.Fatalf("Disable with peppered backup code: %v", err)
+	}
+}

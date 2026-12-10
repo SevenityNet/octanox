@@ -66,6 +66,8 @@ type Instance struct {
 	hooks map[hook.Hook][]func(*Instance)
 	// errorHandlers is a list of error handlers that can be called when an error occurs.
 	errorHandlers []func(error)
+	// errorContextHandlers is a list of context-aware error handlers called alongside errorHandlers.
+	errorContextHandlers []func(*gin.Context, error)
 	// isDebug is a flag that indicates whether the Octanox framework is running in debug mode.
 	isDebug bool
 	// isDryRun is a flag that indicates whether the Octanox framework is running in dry-run mode.
@@ -93,20 +95,21 @@ func New() *Instance {
 	ginEngine := gin.New()
 
 	Current = &Instance{
-		SubRouter:         router.NewSubRouter(&ginEngine.RouterGroup),
-		Gin:               ginEngine,
-		hooks:             make(map[hook.Hook][]func(*Instance)),
-		errorHandlers:     make([]func(error), 0),
-		isDebug:           gin.Mode() == gin.DebugMode,
-		isDryRun:          os.Getenv("NOX__DRY_RUN") == "true",
-		errorWriter:       auth.DefaultErrorWriter,
-		routes:            make([]router.Route, 0),
-		serializers:       serialize.NewRegistry(),
-		shutdownTimeout:   newTimeout("NOX__SHUTDOWN_TIMEOUT", 30*time.Second),
-		readHeaderTimeout: newTimeout("NOX__READ_HEADER_TIMEOUT", 30*time.Second),
-		idleTimeout:       newTimeout("NOX__IDLE_TIMEOUT", 120*time.Second),
-		bodyIdleTimeout:   newTimeout("NOX__BODY_IDLE_TIMEOUT", 60*time.Second),
-		bodyDrainGrace:    newTimeout("NOX__BODY_DRAIN_GRACE", 2*time.Second),
+		SubRouter:            router.NewSubRouter(&ginEngine.RouterGroup),
+		Gin:                  ginEngine,
+		hooks:                make(map[hook.Hook][]func(*Instance)),
+		errorHandlers:        make([]func(error), 0),
+		errorContextHandlers: make([]func(*gin.Context, error), 0),
+		isDebug:              gin.Mode() == gin.DebugMode,
+		isDryRun:             os.Getenv("NOX__DRY_RUN") == "true",
+		errorWriter:          auth.DefaultErrorWriter,
+		routes:               make([]router.Route, 0),
+		serializers:          serialize.NewRegistry(),
+		shutdownTimeout:      newTimeout("NOX__SHUTDOWN_TIMEOUT", 30*time.Second),
+		readHeaderTimeout:    newTimeout("NOX__READ_HEADER_TIMEOUT", 30*time.Second),
+		idleTimeout:          newTimeout("NOX__IDLE_TIMEOUT", 120*time.Second),
+		bodyIdleTimeout:      newTimeout("NOX__BODY_IDLE_TIMEOUT", 60*time.Second),
+		bodyDrainGrace:       newTimeout("NOX__BODY_DRAIN_GRACE", 2*time.Second),
 	}
 
 	// Wire up function variables to break circular dependencies
@@ -133,6 +136,7 @@ func New() *Instance {
 	request.IsDebugFunc = func() bool { return Current.isDebug }
 
 	middleware.EmitErrorFunc = func(err error) { Current.emitError(err) }
+	middleware.EmitContextErrorFunc = func(c *gin.Context, err error) { Current.emitContextError(c, err) }
 
 	Current.emitHook(hook.Hook_Init)
 
@@ -163,9 +167,20 @@ func (i *Instance) ErrorHandler(f func(error)) {
 	i.errorHandlers = append(i.errorHandlers, f)
 }
 
+// ErrorContextHandler registers a context-aware error handler called on panics and non-4xx Gin errors.
+func (i *Instance) ErrorContextHandler(f func(*gin.Context, error)) {
+	i.errorContextHandlers = append(i.errorContextHandlers, f)
+}
+
 // ExtraCORSHeaders appends app-specific headers to the default CORS allow/expose lists; call before Serve.
 func (i *Instance) ExtraCORSHeaders(allow []string, expose []string) *Instance {
 	middleware.ExtraCORSHeaders(allow, expose)
+	return i
+}
+
+// ExtraSensitiveHeaders appends app-specific header names stripped by middleware.ScrubHeaders.
+func (i *Instance) ExtraSensitiveHeaders(names []string) *Instance {
+	middleware.ExtraSensitiveHeaders(names)
 	return i
 }
 
@@ -262,6 +277,12 @@ func (i *Instance) emitHook(h hook.Hook) {
 func (i *Instance) emitError(err error) {
 	for _, f := range i.errorHandlers {
 		f(err)
+	}
+}
+
+func (i *Instance) emitContextError(c *gin.Context, err error) {
+	for _, f := range i.errorContextHandlers {
+		f(c, err)
 	}
 }
 

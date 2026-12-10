@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +28,13 @@ const (
 	userCodeLength      = 8
 )
 
+type UserCodeFormat struct {
+	Alphabet  string
+	Length    int
+	GroupSize int
+	Separator string
+}
+
 type Config struct {
 	StateStore     auth.OAuthStateStore
 	RateLimiter    auth.RateLimiter
@@ -36,6 +45,7 @@ type Config struct {
 	PullTTL        time.Duration
 	HandoffTTL     time.Duration
 	PollInterval   time.Duration
+	UserCodeFormat UserCodeFormat
 	Now            func() time.Time
 }
 
@@ -65,10 +75,11 @@ type HandoffCode struct {
 }
 
 type pullUserRecord struct {
-	DeviceCode        string    `json:"device_code"`
-	TargetSessionType string    `json:"target_session_type,omitempty"`
-	ClientBinding     string    `json:"client_binding,omitempty"`
-	ExpiresAt         time.Time `json:"expires_at"`
+	DeviceCode        string         `json:"device_code"`
+	TargetSessionType string         `json:"target_session_type,omitempty"`
+	ClientBinding     string         `json:"client_binding,omitempty"`
+	Meta              map[string]any `json:"meta,omitempty"`
+	ExpiresAt         time.Time      `json:"expires_at"`
 }
 
 type pullPendingRecord struct {
@@ -78,22 +89,24 @@ type pullPendingRecord struct {
 }
 
 type pullApprovedRecord struct {
-	Subject           string    `json:"subject"`
-	ApproverAuthTime  time.Time `json:"approver_auth_time"`
-	AMR               []string  `json:"amr,omitempty"`
-	Roles             []string  `json:"roles,omitempty"`
-	TargetSessionType string    `json:"target_session_type,omitempty"`
-	ClientBinding     string    `json:"client_binding,omitempty"`
-	ExpiresAt         time.Time `json:"expires_at"`
+	Subject           string         `json:"subject"`
+	ApproverAuthTime  time.Time      `json:"approver_auth_time"`
+	AMR               []string       `json:"amr,omitempty"`
+	Roles             []string       `json:"roles,omitempty"`
+	TargetSessionType string         `json:"target_session_type,omitempty"`
+	ClientBinding     string         `json:"client_binding,omitempty"`
+	Meta              map[string]any `json:"meta,omitempty"`
+	ExpiresAt         time.Time      `json:"expires_at"`
 }
 
 type handoffRecord struct {
-	Subject           string    `json:"subject"`
-	ApproverAuthTime  time.Time `json:"approver_auth_time"`
-	AMR               []string  `json:"amr,omitempty"`
-	Roles             []string  `json:"roles,omitempty"`
-	TargetSessionType string    `json:"target_session_type,omitempty"`
-	ExpiresAt         time.Time `json:"expires_at"`
+	Subject           string         `json:"subject"`
+	ApproverAuthTime  time.Time      `json:"approver_auth_time"`
+	AMR               []string       `json:"amr,omitempty"`
+	Roles             []string       `json:"roles,omitempty"`
+	TargetSessionType string         `json:"target_session_type,omitempty"`
+	Meta              map[string]any `json:"meta,omitempty"`
+	ExpiresAt         time.Time      `json:"expires_at"`
 }
 
 type Service struct {
@@ -142,6 +155,11 @@ func NewService(cfg Config) (*Service, error) {
 			FailClosed: true,
 		}
 	}
+	ucFmt, err := resolveUserCodeFormat(cfg.UserCodeFormat)
+	if err != nil {
+		return nil, err
+	}
+	cfg.UserCodeFormat = ucFmt
 	return &Service{cfg: cfg}, nil
 }
 
@@ -150,11 +168,15 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) StartPull(ctx context.Context, targetSessionType, clientBinding string) (*PullStart, error) {
+	return s.StartPullWithMeta(ctx, targetSessionType, clientBinding, nil)
+}
+
+func (s *Service) StartPullWithMeta(ctx context.Context, targetSessionType, clientBinding string, meta map[string]any) (*PullStart, error) {
 	deviceCode, err := randomHex(32)
 	if err != nil {
 		return nil, fmt.Errorf("device: failed to generate device code: %w", err)
 	}
-	userCode, err := generateUserCode()
+	userCode, err := s.cfg.UserCodeFormat.generate()
 	if err != nil {
 		return nil, fmt.Errorf("device: failed to generate user code: %w", err)
 	}
@@ -165,6 +187,7 @@ func (s *Service) StartPull(ctx context.Context, targetSessionType, clientBindin
 		DeviceCode:        deviceCode,
 		TargetSessionType: targetSessionType,
 		ClientBinding:     clientBinding,
+		Meta:              maps.Clone(meta),
 		ExpiresAt:         expiresAt,
 	})
 	if err != nil {
@@ -179,7 +202,7 @@ func (s *Service) StartPull(ctx context.Context, targetSessionType, clientBindin
 		return nil, err
 	}
 
-	userKey := pullUserKey(normalizeUserCode(userCode))
+	userKey := pullUserKey(s.cfg.UserCodeFormat.normalize(userCode))
 	if err := s.cfg.StateStore.Set(ctx, userKey, string(userRaw), s.cfg.PullTTL); err != nil {
 		return nil, err
 	}
@@ -203,7 +226,7 @@ func (s *Service) ApprovePull(ctx context.Context, userCode string, approver *au
 	if err := s.reserveRateLimits(ctx, "device:approve:sub", approver.Subject, "device:approve:ip", auth.NormalizeRateLimitIP(clientIP)); err != nil {
 		return err
 	}
-	normCode := normalizeUserCode(userCode)
+	normCode := s.cfg.UserCodeFormat.normalize(userCode)
 	if normCode == "" {
 		return auth.ErrStateInvalid
 	}
@@ -229,6 +252,7 @@ func (s *Service) ApprovePull(ctx context.Context, userCode string, approver *au
 		Roles:             slices.Clone(approver.Roles),
 		TargetSessionType: rec.TargetSessionType,
 		ClientBinding:     rec.ClientBinding,
+		Meta:              maps.Clone(rec.Meta),
 		ExpiresAt:         rec.ExpiresAt,
 	}
 	approvedRaw, err := json.Marshal(approved)
@@ -311,6 +335,10 @@ func (s *Service) tryRedeemApproved(ctx context.Context, deviceCode, clientBindi
 	_, _ = s.cfg.StateStore.Pop(ctx, pullPendingKey(deviceCode))
 	s.pendingMu.Unlock()
 
+	var extra any
+	if len(rec.Meta) > 0 {
+		extra = maps.Clone(rec.Meta)
+	}
 	outcome, err := s.cfg.Pipeline.Complete(ctx, auth.PrimaryResult{
 		Subject:     rec.Subject,
 		Method:      "device",
@@ -319,6 +347,7 @@ func (s *Service) tryRedeemApproved(ctx context.Context, deviceCode, clientBindi
 		Roles:       slices.Clone(rec.Roles),
 		ClientIP:    clientIP,
 		MaxAuthTime: rec.ApproverAuthTime,
+		Extra:       extra,
 	})
 	if err != nil {
 		return &PollResult{Status: PollApproved, Outcome: outcome}, true, err
@@ -328,6 +357,21 @@ func (s *Service) tryRedeemApproved(ctx context.Context, deviceCode, clientBindi
 
 func (s *Service) peekPending(ctx context.Context, deviceCode string, now time.Time) (*pullPendingRecord, error) {
 	key := pullPendingKey(deviceCode)
+	if rs, ok := s.cfg.StateStore.(auth.ReadableStateStore); ok {
+		raw, err := rs.Get(ctx, key)
+		if err != nil || raw == "" {
+			return nil, err
+		}
+		var rec pullPendingRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, nil
+		}
+		if !rec.ExpiresAt.After(now) {
+			return nil, nil
+		}
+		return &rec, nil
+	}
+
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 
@@ -350,6 +394,10 @@ func (s *Service) peekPending(ctx context.Context, deviceCode string, now time.T
 }
 
 func (s *Service) CreateHandoff(ctx context.Context, approver *auth.Principal, maxFreshAge time.Duration, targetSessionType, clientIP string) (*HandoffCode, error) {
+	return s.CreateHandoffWithMeta(ctx, approver, maxFreshAge, targetSessionType, clientIP, nil)
+}
+
+func (s *Service) CreateHandoffWithMeta(ctx context.Context, approver *auth.Principal, maxFreshAge time.Duration, targetSessionType, clientIP string, meta map[string]any) (*HandoffCode, error) {
 	now := s.now()
 	if err := checkFreshApprover(approver, maxFreshAge, now); err != nil {
 		return nil, err
@@ -368,6 +416,7 @@ func (s *Service) CreateHandoff(ctx context.Context, approver *auth.Principal, m
 		AMR:               slices.Clone(approver.AMR),
 		Roles:             slices.Clone(approver.Roles),
 		TargetSessionType: targetSessionType,
+		Meta:              maps.Clone(meta),
 		ExpiresAt:         expiresAt,
 	})
 	if err != nil {
@@ -414,6 +463,10 @@ func (s *Service) RedeemHandoff(ctx context.Context, code, clientIP, userAgent s
 	if s.now().After(rec.ExpiresAt) {
 		return nil, auth.ErrStateInvalid
 	}
+	var extra any
+	if len(rec.Meta) > 0 {
+		extra = maps.Clone(rec.Meta)
+	}
 	return s.cfg.Pipeline.Complete(ctx, auth.PrimaryResult{
 		Subject:     rec.Subject,
 		Method:      "device",
@@ -423,6 +476,7 @@ func (s *Service) RedeemHandoff(ctx context.Context, code, clientIP, userAgent s
 		ClientIP:    clientIP,
 		UserAgent:   userAgent,
 		MaxAuthTime: rec.ApproverAuthTime,
+		Extra:       extra,
 	})
 }
 
@@ -468,34 +522,80 @@ func (s *Service) reserveOne(ctx context.Context, policy auth.RatePolicy, scope,
 	return nil
 }
 
-func generateUserCode() (string, error) {
-	b := make([]byte, userCodeLength)
-	if _, err := io.ReadFull(rand.Reader, b); err != nil {
-		return "", err
+func resolveUserCodeFormat(f UserCodeFormat) (UserCodeFormat, error) {
+	if f == (UserCodeFormat{}) {
+		return UserCodeFormat{
+			Alphabet:  userCodeAlphabet,
+			Length:    userCodeLength,
+			GroupSize: 4,
+			Separator: "-",
+		}, nil
 	}
-	out := make([]byte, userCodeLength+1)
-	for i := 0; i < userCodeLength; i++ {
-		ch := userCodeAlphabet[b[i]&31]
-		if i < 4 {
-			out[i] = ch
-		} else {
-			out[i+1] = ch
+	if f.Alphabet == "" {
+		f.Alphabet = userCodeAlphabet
+	} else if len(f.Alphabet) < 2 {
+		return UserCodeFormat{}, errors.New("device: user code alphabet must have at least 2 characters")
+	} else {
+		for i := 0; i < len(f.Alphabet); i++ {
+			if f.Alphabet[i] >= 0x80 {
+				return UserCodeFormat{}, errors.New("device: user code alphabet must be ASCII")
+			}
 		}
 	}
-	out[4] = '-'
-	return string(out), nil
+	if f.Length == 0 {
+		f.Length = userCodeLength
+	} else if f.Length < 4 {
+		return UserCodeFormat{}, errors.New("device: user code length must be at least 4")
+	}
+	if f.GroupSize < 0 {
+		return UserCodeFormat{}, errors.New("device: user code group size must be non-negative")
+	}
+	if f.GroupSize > 0 && f.Separator == "" {
+		f.Separator = "-"
+	}
+	return f, nil
 }
 
-func normalizeUserCode(code string) string {
+func (f UserCodeFormat) generate() (string, error) {
+	alphaLen := big.NewInt(int64(len(f.Alphabet)))
+	var b strings.Builder
+	for i := range f.Length {
+		if i > 0 && f.GroupSize > 0 && i%f.GroupSize == 0 && f.Separator != "" {
+			b.WriteString(f.Separator)
+		}
+		idx, err := rand.Int(rand.Reader, alphaLen)
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte(f.Alphabet[idx.Int64()])
+	}
+	return b.String(), nil
+}
+
+func (f UserCodeFormat) normalize(code string) string {
+	if f.Separator != "" {
+		code = strings.ReplaceAll(code, f.Separator, "")
+	}
+	hasUpper, hasLower := false, false
+	for i := 0; i < len(f.Alphabet); i++ {
+		c := f.Alphabet[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		}
+	}
 	var b strings.Builder
 	b.Grow(len(code))
 	for i := 0; i < len(code); i++ {
 		c := code[i]
-		if c == '-' || c == ' ' || c == '\t' {
+		if c == ' ' || c == '\t' {
 			continue
 		}
-		if c >= 'a' && c <= 'z' {
+		if hasUpper && !hasLower && c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'
+		} else if hasLower && !hasUpper && c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
 		b.WriteByte(c)
 	}

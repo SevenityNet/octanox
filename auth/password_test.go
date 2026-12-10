@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -124,5 +126,94 @@ func TestPasswordHasher_DecoyAlgorithmAndTooLongMessage(t *testing.T) {
 	}
 	if strings.Contains(ErrPasswordTooLong.Message, "72") {
 		t.Fatalf("ErrPasswordTooLong.Message must not hardcode 72 bytes: %q", ErrPasswordTooLong.Message)
+	}
+}
+
+func TestPasswordHasher_ConcurrencyCapAndContext(t *testing.T) {
+	if _, err := NewPasswordHasher(PasswordHasherConfig{MaxConcurrency: -1}); err == nil {
+		t.Fatal("expected error for negative MaxConcurrency")
+	}
+
+	h, err := NewPasswordHasher(PasswordHasherConfig{
+		Algorithm:      PasswordAlgArgon2id,
+		Argon2:         Argon2Params{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
+		MaxConcurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewPasswordHasher: %v", err)
+	}
+	hash, err := h.HashContext(context.Background(), "Secret123!")
+	if err != nil {
+		t.Fatalf("HashContext: %v", err)
+	}
+
+	// Already-cancelled context fails deterministically before acquiring the semaphore.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.HashContext(canceledCtx, "Secret123!"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from HashContext, got %v", err)
+	}
+	if _, err := h.VerifyContext(canceledCtx, "Secret123!", hash); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from VerifyContext, got %v", err)
+	}
+	if _, err := h.VerifyContext(canceledCtx, "Secret123!", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from VerifyContext decoy, got %v", err)
+	}
+
+	// Queued HashContext and VerifyContext block while the single slot is occupied and abort on cancel.
+	synctest.Test(t, func(t *testing.T) {
+		bh, err := NewPasswordHasher(PasswordHasherConfig{
+			Algorithm:      PasswordAlgArgon2id,
+			Argon2:         Argon2Params{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
+			MaxConcurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewPasswordHasher in bubble: %v", err)
+		}
+		bh.sem <- struct{}{}
+		defer func() { <-bh.sem }()
+
+		// Malformed Argon2id PHC hashes fail cheaply before waiting on the semaphore.
+		if _, err := bh.VerifyContext(context.Background(), "Secret123!", "$argon2id$v=18$bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("expected cheap ErrInvalidCredentials for malformed PHC, got %v", err)
+		}
+
+		hashCtx, cancelHash := context.WithCancel(context.Background())
+		hashErrCh := make(chan error, 1)
+		go func() {
+			_, err := bh.HashContext(hashCtx, "Secret123!")
+			hashErrCh <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-hashErrCh:
+			t.Fatalf("expected HashContext to block on full semaphore, got %v", err)
+		default:
+		}
+		cancelHash()
+		if err := <-hashErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected queued HashContext to return context.Canceled, got %v", err)
+		}
+
+		verifyCtx, cancelVerify := context.WithCancel(context.Background())
+		verifyErrCh := make(chan error, 1)
+		go func() {
+			_, err := bh.VerifyContext(verifyCtx, "Secret123!", hash)
+			verifyErrCh <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-verifyErrCh:
+			t.Fatalf("expected VerifyContext to block on full semaphore, got %v", err)
+		default:
+		}
+		cancelVerify()
+		if err := <-verifyErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected queued VerifyContext to return context.Canceled, got %v", err)
+		}
+	})
+
+	if needsRehash, err := h.VerifyContext(context.Background(), "Secret123!", hash); err != nil || needsRehash {
+		t.Fatalf("expected VerifyContext to succeed once slot released, got needsRehash=%v err=%v", needsRehash, err)
 	}
 }

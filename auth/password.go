@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -23,9 +24,10 @@ const (
 	PasswordAlgArgon2id PasswordAlg = "argon2id"
 	PasswordAlgBcrypt   PasswordAlg = "bcrypt"
 
-	DefaultBcryptCost      = 12
-	MaxPasswordBytes       = 72
-	MaxArgon2PasswordBytes = 1024
+	DefaultBcryptCost           = 12
+	DefaultArgon2MaxConcurrency = 4
+	MaxPasswordBytes            = 72
+	MaxArgon2PasswordBytes      = 1024
 
 	argon2MaxMemory     uint32 = 1024 * 1024
 	argon2MaxIterations uint32 = 64
@@ -67,6 +69,7 @@ type PasswordHasherConfig struct {
 	Argon2         Argon2Params
 	BcryptCost     int
 	MaxBytes       int
+	MaxConcurrency int
 }
 
 type PasswordHasher struct {
@@ -76,6 +79,7 @@ type PasswordHasher struct {
 	bcryptCost  int
 	bcryptDecoy []byte
 	maxBytes    int
+	sem         chan struct{}
 }
 
 func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
@@ -156,6 +160,14 @@ func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
 		}
 	}
 
+	if cfg.MaxConcurrency < 0 {
+		return nil, fmt.Errorf("auth: max concurrency must be >= 0, got %d", cfg.MaxConcurrency)
+	}
+	semSize := cfg.MaxConcurrency
+	if semSize == 0 {
+		semSize = DefaultArgon2MaxConcurrency
+	}
+
 	return &PasswordHasher{
 		alg:         alg,
 		decoyAlg:    decoyAlg,
@@ -163,6 +175,7 @@ func NewPasswordHasher(cfg PasswordHasherConfig) (*PasswordHasher, error) {
 		bcryptCost:  cost,
 		bcryptDecoy: bcryptDecoy,
 		maxBytes:    maxBytes,
+		sem:         make(chan struct{}, semSize),
 	}, nil
 }
 
@@ -174,12 +187,44 @@ func DefaultPasswordHasher() *PasswordHasher {
 	return h
 }
 
+func (h *PasswordHasher) acquire(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h.sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case h.sem <- struct{}{}:
+		return func() { <-h.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (h *PasswordHasher) Hash(password string) (string, error) {
+	return h.HashContext(context.Background(), password)
+}
+
+func (h *PasswordHasher) HashContext(ctx context.Context, password string) (string, error) {
 	if len(password) > h.maxBytes {
 		return "", ErrPasswordTooLong
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	switch h.alg {
 	case PasswordAlgArgon2id:
+		release, err := h.acquire(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer release()
 		salt := make([]byte, h.argon2.SaltLength)
 		if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 			return "", fmt.Errorf("auth: argon2 salt generation failed: %w", err)
@@ -205,8 +250,17 @@ func (h *PasswordHasher) Hash(password string) (string, error) {
 }
 
 func (h *PasswordHasher) Verify(password, storedHash string) (needsRehash bool, err error) {
+	return h.VerifyContext(context.Background(), password, storedHash)
+}
+
+func (h *PasswordHasher) VerifyContext(ctx context.Context, password, storedHash string) (needsRehash bool, err error) {
 	if len(password) > h.maxBytes {
 		return false, ErrPasswordTooLong
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 	if storedHash == "" {
 		if h.decoyAlg == PasswordAlgBcrypt {
@@ -217,12 +271,17 @@ func (h *PasswordHasher) Verify(password, storedHash string) (needsRehash bool, 
 			}
 			_ = bcrypt.CompareHashAndPassword(h.bcryptDecoy, []byte(pw))
 		} else {
+			release, err := h.acquire(ctx)
+			if err != nil {
+				return false, err
+			}
+			defer release()
 			_ = argon2.IDKey([]byte(password), argon2DecoySalt, h.argon2.Iterations, h.argon2.Memory, h.argon2.Parallelism, h.argon2.KeyLength)
 		}
 		return false, ErrInvalidCredentials
 	}
 	if strings.HasPrefix(storedHash, "$argon2id$") {
-		m, t, p, keyLen, err := verifyArgon2id(password, storedHash)
+		m, t, p, keyLen, err := h.verifyArgon2id(ctx, password, storedHash)
 		if err != nil {
 			return false, err
 		}
@@ -294,11 +353,16 @@ func parseArgon2idPHC(encoded string) (memory, iterations uint32, parallelism ui
 	return m, t, p, salt, key, nil
 }
 
-func verifyArgon2id(password, storedHash string) (memory, iterations uint32, parallelism uint8, keyLen uint32, err error) {
+func (h *PasswordHasher) verifyArgon2id(ctx context.Context, password, storedHash string) (memory, iterations uint32, parallelism uint8, keyLen uint32, err error) {
 	m, t, p, salt, key, parseErr := parseArgon2idPHC(storedHash)
 	if parseErr != nil {
 		return 0, 0, 0, 0, ErrInvalidCredentials.Wrap(parseErr)
 	}
+	release, err := h.acquire(ctx)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer release()
 	computed := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(key)))
 	if subtle.ConstantTimeCompare(computed, key) != 1 {
 		return 0, 0, 0, 0, ErrInvalidCredentials

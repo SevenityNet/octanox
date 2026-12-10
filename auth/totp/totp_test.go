@@ -319,3 +319,119 @@ func TestBackupCodes_PepperAndRateLimiting(t *testing.T) {
 		t.Fatalf("Disable with peppered backup code: %v", err)
 	}
 }
+
+type casTOTPStore struct {
+	*memoryTOTPStore
+}
+
+func (s *casTOTPStore) ActivateSecretIfMatch(_ context.Context, subject, expectedStoredSecret string, hashedBackupCodes []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.secrets[subject]
+	if r.verified || r.secret != expectedStoredSecret {
+		return ErrSecretChanged
+	}
+	r.verified = true
+	r.backupCodes = append([]string(nil), hashedBackupCodes...)
+	s.secrets[subject] = r
+	return nil
+}
+
+type hookReplayGuard struct {
+	inner  ReplayGuard
+	onMark func()
+}
+
+func (g *hookReplayGuard) MarkUsed(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	ok, err := g.inner.MarkUsed(ctx, key, ttl)
+	if err == nil && ok && g.onMark != nil {
+		g.onMark()
+	}
+	return ok, err
+}
+
+func TestService_CompareAndActivateBackupFallbackAndAuditIP(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	baseStore := newMemoryTOTPStore()
+	casStore := &casTOTPStore{memoryTOTPStore: baseStore}
+	memGuard := NewMemoryReplayGuard()
+	memGuard.Now = func() time.Time { return now }
+	hookGuard := &hookReplayGuard{inner: memGuard}
+	box := mustTestSecretBox(t)
+
+	var audits []auth.AuditEvent
+	svc, err := NewService(Config{
+		Issuer:          "MTN-Media",
+		SecretBox:       box,
+		Store:           casStore,
+		ReplayGuard:     hookGuard,
+		BackupCodeCount: 2,
+		Audit:           func(_ context.Context, e auth.AuditEvent) { audits = append(audits, e) },
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	ctx := auth.WithClientIP(context.Background(), "203.0.113.10")
+	enr1, err := svc.BeginEnroll(ctx, "user-cas", "alice@example.com")
+	if err != nil {
+		t.Fatalf("BeginEnroll 1: %v", err)
+	}
+	code1, err := ptotp.GenerateCode(enr1.Secret, now)
+	if err != nil {
+		t.Fatalf("GenerateCode 1: %v", err)
+	}
+
+	// Simulate a concurrent BeginEnroll overwriting the pending secret before activation.
+	var enr2 *Enrollment
+	hookGuard.onMark = func() {
+		hookGuard.onMark = nil
+		var bErr error
+		enr2, bErr = svc.BeginEnroll(ctx, "user-cas", "alice@example.com")
+		if bErr != nil {
+			t.Errorf("concurrent BeginEnroll: %v", bErr)
+		}
+	}
+	if _, err := svc.VerifyEnroll(ctx, "user-cas", code1); !errors.Is(err, ErrSecretChanged) {
+		t.Fatalf("expected ErrSecretChanged on stale pending secret, got %v", err)
+	}
+	if _, verified, _ := casStore.GetSecret(ctx, "user-cas"); verified {
+		t.Fatal("expected subject to remain unverified after ErrSecretChanged")
+	}
+
+	// Completing enrollment for the latest pending secret succeeds and records context client IP.
+	code2, err := ptotp.GenerateCode(enr2.Secret, now)
+	if err != nil {
+		t.Fatalf("GenerateCode 2: %v", err)
+	}
+	backupCodes, err := svc.VerifyEnroll(ctx, "user-cas", code2)
+	if err != nil {
+		t.Fatalf("VerifyEnroll 2: %v", err)
+	}
+	if len(audits) != 1 || audits[0].Type != AuditTOTPEnrolled || audits[0].IP != "203.0.113.10" {
+		t.Fatalf("expected AuditTOTPEnrolled with context IP, got %+v", audits)
+	}
+
+	// Corrupt stored TOTP secret ciphertext so decryption fails; backup code must still recover.
+	baseStore.mu.Lock()
+	row := baseStore.secrets["user-cas"]
+	row.secret = "enc:corrupt-ciphertext"
+	baseStore.secrets["user-cas"] = row
+	baseStore.mu.Unlock()
+
+	if err := svc.Verify(ctx, "user-cas", auth.MFAFactor{Method: "totp", Code: "WRONG999"}); err == nil || errors.Is(err, auth.ErrMFAInvalid) {
+		t.Fatalf("expected decrypt error when backup code does not match, got %v", err)
+	}
+	if err := svc.Verify(ctx, "user-cas", auth.MFAFactor{Method: "totp", Code: backupCodes[0]}); err != nil {
+		t.Fatalf("expected backup code fallback to succeed despite decrypt error, got %v", err)
+	}
+
+	// Disable with remaining backup code also succeeds and populates AuditTOTPDisabled IP from context.
+	if err := svc.Disable(ctx, "user-cas", backupCodes[1]); err != nil {
+		t.Fatalf("Disable via backup code fallback: %v", err)
+	}
+	if len(audits) != 2 || audits[1].Type != AuditTOTPDisabled || audits[1].IP != "203.0.113.10" {
+		t.Fatalf("expected AuditTOTPDisabled with context IP, got %+v", audits)
+	}
+}

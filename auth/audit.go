@@ -36,12 +36,32 @@ type AuditEvent struct {
 
 type AuditSink func(ctx context.Context, event AuditEvent)
 
+type clientIPContextKey struct{}
+
+func WithClientIP(ctx context.Context, ip string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, clientIPContextKey{}, ip)
+}
+
+func ClientIPFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ip, _ := ctx.Value(clientIPContextKey{}).(string)
+	return ip
+}
+
 func EmitAudit(ctx context.Context, sink AuditSink, event AuditEvent) {
 	if sink == nil {
 		return
 	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
+	}
+	if event.IP == "" {
+		event.IP = ClientIPFromContext(ctx)
 	}
 	sink(ctx, event)
 }

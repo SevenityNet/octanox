@@ -86,6 +86,10 @@ const (
 	StatusIssued      PipelineStatus = "issued"
 	StatusMFARequired PipelineStatus = "mfa_required"
 	StatusDenied      PipelineStatus = "denied"
+
+	MFARateScopeSub       = "mfa:sub"
+	MFARateScopeIP        = "mfa:ip"
+	MFARateScopeChallenge = "mfa:challenge"
 )
 
 type PendingMFAChallenge struct {
@@ -117,6 +121,7 @@ type PipelineConfig struct {
 	StateStore         OAuthStateStore
 	RateLimiter        RateLimiter
 	MFARatePolicy      RatePolicy
+	MFAIPRatePolicy    RatePolicy
 	SessionManager     *SessionManager
 	AuditSink          AuditSink
 	PendingTTL         time.Duration
@@ -151,6 +156,14 @@ func NewPipeline(cfg PipelineConfig) (*Pipeline, error) {
 			Window:        5 * time.Minute,
 			BlockDuration: 15 * time.Minute,
 			FailClosed:    true,
+		}
+	}
+	if cfg.MFAIPRatePolicy.Limit <= 0 || cfg.MFAIPRatePolicy.Window <= 0 {
+		cfg.MFAIPRatePolicy = RatePolicy{
+			Limit:         max(cfg.MFARatePolicy.Limit*5, 50),
+			Window:        cfg.MFARatePolicy.Window,
+			BlockDuration: cfg.MFARatePolicy.BlockDuration,
+			FailClosed:    cfg.MFARatePolicy.FailClosed,
 		}
 	}
 	policy := DefaultMFAPolicy()
@@ -227,7 +240,7 @@ func (p *Pipeline) Complete(ctx context.Context, res PrimaryResult) (*PipelineOu
 				return nil, err
 			}
 			if p.cfg.RateLimiter != nil {
-				_ = p.cfg.RateLimiter.Reset(ctx, "mfa:sub", res.Subject)
+				_ = p.cfg.RateLimiter.Reset(ctx, MFARateScopeSub, res.Subject)
 			}
 			EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
 				Type:      AuditMFASuccess,
@@ -298,7 +311,18 @@ func (p *Pipeline) VerifyPendingMFA(ctx context.Context, req VerifyPendingMFAReq
 	}
 	now := p.now()
 	key := "mfa:" + req.ChallengeID
-	raw, err := p.cfg.StateStore.Pop(ctx, key)
+	rs, readable := p.cfg.StateStore.(ReadableStateStore)
+	nonDestructive := readable && p.cfg.RateLimiter != nil
+
+	var (
+		raw string
+		err error
+	)
+	if nonDestructive {
+		raw, err = rs.Get(ctx, key)
+	} else {
+		raw, err = p.cfg.StateStore.Pop(ctx, key)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -307,16 +331,22 @@ func (p *Pipeline) VerifyPendingMFA(ctx context.Context, req VerifyPendingMFAReq
 	}
 	var state pendingMFAState
 	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		if nonDestructive {
+			_, _ = p.cfg.StateStore.Pop(ctx, key)
+		}
 		return nil, ErrStateInvalid
 	}
-	if now.After(state.ExpiresAt) {
+	if !now.Before(state.ExpiresAt) {
+		if nonDestructive {
+			_, _ = p.cfg.StateStore.Pop(ctx, key)
+		}
 		return nil, ErrStateInvalid
 	}
 	remainingTTL := state.ExpiresAt.Sub(now)
 
-	// Re-store untouched on binding mismatch so a stray token cannot wipe the owner's pending ceremony.
+	// Re-store untouched on binding mismatch when popped so a stray token cannot wipe the owner's pending ceremony.
 	if subtle.ConstantTimeCompare([]byte(req.BindingToken), []byte(state.BindingToken)) != 1 {
-		if remainingTTL > 0 {
+		if !nonDestructive {
 			_ = p.cfg.StateStore.Set(ctx, key, raw, remainingTTL)
 		}
 		return nil, ErrStateInvalid
@@ -332,7 +362,7 @@ func (p *Pipeline) VerifyPendingMFA(ctx context.Context, req VerifyPendingMFAReq
 	}
 
 	if err := p.reserveMFARateLimit(ctx, state.Subject, clientIP); err != nil {
-		if remainingTTL > 0 {
+		if !nonDestructive {
 			_ = p.cfg.StateStore.Set(ctx, key, raw, remainingTTL)
 		}
 		EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
@@ -346,8 +376,39 @@ func (p *Pipeline) VerifyPendingMFA(ctx context.Context, req VerifyPendingMFAReq
 		return nil, err
 	}
 
+	var challengeDec RateDecision
+	if nonDestructive {
+		var rlErr error
+		challengeDec, rlErr = p.cfg.RateLimiter.Reserve(ctx, MFARateScopeChallenge, req.ChallengeID, RatePolicy{
+			Limit:      state.MaxAttempts,
+			Window:     remainingTTL,
+			FailClosed: true,
+		})
+		if rlErr != nil {
+			EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
+				Type:      AuditMFAFailed,
+				Timestamp: now,
+				Subject:   state.Subject,
+				Method:    req.Factor.Method,
+				IP:        clientIP,
+				Reason:    "rate_limited",
+			})
+			return nil, ErrRateLimited.Wrap(rlErr)
+		}
+		if !challengeDec.Allowed {
+			EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
+				Type:      AuditMFAFailed,
+				Timestamp: now,
+				Subject:   state.Subject,
+				Method:    req.Factor.Method,
+				IP:        clientIP,
+				Reason:    "rate_limited",
+			})
+			return nil, ErrRateLimited.WithRetryAfter(remainingTTL)
+		}
+	}
+
 	if err := p.verifyFactor(ctx, state.Subject, req.Factor); err != nil {
-		state.Attempts++
 		EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
 			Type:      AuditMFAFailed,
 			Timestamp: now,
@@ -356,19 +417,38 @@ func (p *Pipeline) VerifyPendingMFA(ctx context.Context, req VerifyPendingMFAReq
 			IP:        clientIP,
 			Reason:    err.Error(),
 		})
-		if state.Attempts >= state.MaxAttempts {
-			return nil, ErrRateLimited
-		}
-		if remainingTTL > 0 {
-			if updated, mErr := json.Marshal(state); mErr == nil {
-				_ = p.cfg.StateStore.Set(ctx, key, string(updated), remainingTTL)
+		if nonDestructive {
+			if challengeDec.Remaining <= 0 {
+				_, _ = p.cfg.StateStore.Pop(ctx, key)
+				return nil, ErrRateLimited.WithRetryAfter(remainingTTL)
 			}
+			return nil, err
+		}
+		state.Attempts++
+		if state.Attempts >= state.MaxAttempts {
+			return nil, ErrRateLimited.WithRetryAfter(remainingTTL)
+		}
+		if updated, mErr := json.Marshal(state); mErr == nil {
+			_ = p.cfg.StateStore.Set(ctx, key, string(updated), remainingTTL)
 		}
 		return nil, err
 	}
 
+	if nonDestructive {
+		consumed, popErr := p.cfg.StateStore.Pop(ctx, key)
+		if popErr != nil {
+			return nil, popErr
+		}
+		if consumed == "" {
+			return nil, ErrStateInvalid
+		}
+	}
+
 	if p.cfg.RateLimiter != nil {
-		_ = p.cfg.RateLimiter.Reset(ctx, "mfa:sub", state.Subject)
+		_ = p.cfg.RateLimiter.Reset(ctx, MFARateScopeSub, state.Subject)
+		if nonDestructive {
+			_ = p.cfg.RateLimiter.Reset(ctx, MFARateScopeChallenge, req.ChallengeID)
+		}
 	}
 	EmitAudit(ctx, p.cfg.AuditSink, AuditEvent{
 		Type:      AuditMFASuccess,
@@ -436,11 +516,11 @@ func (p *Pipeline) reserveMFARateLimit(ctx context.Context, subject, clientIP st
 	if p.cfg.RateLimiter == nil {
 		return nil
 	}
-	if err := checkRateLimit(ctx, p.cfg.RateLimiter, "mfa:sub", subject, p.cfg.MFARatePolicy); err != nil {
+	if err := checkRateLimit(ctx, p.cfg.RateLimiter, MFARateScopeSub, subject, p.cfg.MFARatePolicy); err != nil {
 		return err
 	}
 	if normIP := NormalizeRateLimitIP(clientIP); normIP != "" {
-		if err := checkRateLimit(ctx, p.cfg.RateLimiter, "mfa:ip", normIP, p.cfg.MFARatePolicy); err != nil {
+		if err := checkRateLimit(ctx, p.cfg.RateLimiter, MFARateScopeIP, normIP, p.cfg.MFAIPRatePolicy); err != nil {
 			return err
 		}
 	}

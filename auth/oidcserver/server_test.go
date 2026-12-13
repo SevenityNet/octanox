@@ -205,7 +205,7 @@ func mountTestIdP(t *testing.T, cfg Config) (*Server, *httptest.Server, *string)
 		JWKSURI:               ts.URL + "/.well-known/jwks.json",
 	}
 	if cfg.Hooks.BuildAuthorizeRedirect == nil {
-		cfg.Hooks.BuildAuthorizeRedirect = func(client *Client, p AuthorizeParams) string {
+		cfg.Hooks.BuildAuthorizeRedirect = func(_ *gin.Context, client *Client, p AuthorizeParams) (string, error) {
 			q := url.Values{}
 			q.Set("client_id", p.ClientID)
 			q.Set("redirect_url", p.RedirectURI)
@@ -220,7 +220,7 @@ func mountTestIdP(t *testing.T, cfg Config) (*Server, *httptest.Server, *string)
 				q.Set("code_challenge", p.CodeChallenge)
 				q.Set("code_challenge_method", p.CodeChallengeMethod)
 			}
-			return "https://panel.example.test/oauth2/" + url.PathEscape(client.ID) + "/authenticate?" + q.Encode()
+			return "https://panel.example.test/oauth2/" + url.PathEscape(client.ID) + "/authenticate?" + q.Encode(), nil
 		}
 	}
 	if cfg.Hooks.BuildClaims == nil {
@@ -817,4 +817,131 @@ func TestSecurityControls(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAuthorizeHooksAndIssueAuthorizationCode(t *testing.T) {
+	clientSecret := "direct-issue-secret"
+	client := &Client{
+		ID:                "client-direct",
+		Name:              "Direct App",
+		SecretHash:        HashClientSecret(clientSecret),
+		RedirectURIs:      []string{"https://app.example.test/cb"},
+		SkipAuthorize:     true,
+		IDTokenSigningAlg: AlgRS256,
+	}
+
+	var gotParams AuthorizeParams
+	var hookErr error
+	srv, ts, _ := mountTestIdP(t, Config{
+		KeyStore:       &memKeyStore{},
+		ClientStore:    &memClientStore{clients: map[string]*Client{client.ID: client}},
+		SessionManager: newTestSessionManager(t, nil),
+		SecretBox:      newTestSecretBox(t),
+		Hooks: Hooks{
+			BuildAuthorizeRedirect: func(_ *gin.Context, _ *Client, p AuthorizeParams) (string, error) {
+				gotParams = p
+				if hookErr != nil {
+					return "", hookErr
+				}
+				return "https://panel.example.test/oauth2/mtnai/signup", nil
+			},
+		},
+	})
+	if err := srv.RotateKeys(context.Background()); err != nil {
+		t.Fatalf("RotateKeys: %v", err)
+	}
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	q := url.Values{
+		"response_type": {"code"},
+		"client_id":     {client.ID},
+		"redirect_uri":  {"https://app.example.test/cb"},
+		"state":         {"st-direct"},
+		"scope":         {"openid email"},
+		"prompt":        {"create"},
+		"login_hint":    {"alice@example.test"},
+	}
+	resp, err := noRedirect.Get(ts.URL + "/v1/auth/oauth2?" + q.Encode())
+	if err != nil {
+		t.Fatalf("GET authorize: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Pragma") != "no-cache" {
+		t.Fatalf("unexpected authorize response status=%d cache=%q pragma=%q", resp.StatusCode, resp.Header.Get("Cache-Control"), resp.Header.Get("Pragma"))
+	}
+	if gotParams.Prompt != "create" || gotParams.LoginHint != "alice@example.test" {
+		t.Fatalf("hook params = %+v", gotParams)
+	}
+
+	hookErr = &OAuthError{Code: "access_denied", Description: "blocked", Status: http.StatusForbidden}
+	errResp, err := noRedirect.Get(ts.URL + "/v1/auth/oauth2?" + q.Encode())
+	if err != nil {
+		t.Fatalf("GET authorize error path: %v", err)
+	}
+	defer errResp.Body.Close()
+	if errResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 from OAuthError hook, got %d", errResp.StatusCode)
+	}
+	hookErr = nil
+
+	ctx := context.Background()
+	if _, err := srv.IssueAuthorizationCode(ctx, IssueAuthCodeParams{
+		Subject:  "sub-1",
+		ClientID: client.ID,
+		State:    "st-1",
+	}); err == nil {
+		t.Fatal("expected error when RedirectURI is empty")
+	}
+	if _, err := srv.IssueAuthorizationCode(ctx, IssueAuthCodeParams{
+		Subject:     "sub-1",
+		ClientID:    client.ID,
+		RedirectURI: "https://evil.example/cb",
+		State:       "st-1",
+	}); err == nil {
+		t.Fatal("expected error for unregistered RedirectURI")
+	}
+
+	verifier, challenge := auth.GeneratePKCE()
+	authTime := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+	code, err := srv.IssueAuthorizationCode(ctx, IssueAuthCodeParams{
+		Subject:             "sub-42",
+		AuthTime:            authTime,
+		ClientID:            client.ID,
+		RedirectURI:         "https://app.example.test/cb",
+		State:               "st-2",
+		Scope:               "openid email",
+		Nonce:               "nonce-42",
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+	})
+	if err != nil {
+		t.Fatalf("IssueAuthorizationCode: %v", err)
+	}
+
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {"https://app.example.test/cb"},
+		"code_verifier": {verifier},
+	}
+	tokReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/oauth2/token", strings.NewReader(form.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth(client.ID, clientSecret)
+	tokResp, err := http.DefaultClient.Do(tokReq)
+	if err != nil {
+		t.Fatalf("POST token: %v", err)
+	}
+	defer tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("token status = %d", tokResp.StatusCode)
+	}
+	var tokBody struct {
+		IDToken string `json:"id_token"`
+	}
+	if err := json.NewDecoder(tokResp.Body).Decode(&tokBody); err != nil {
+		t.Fatalf("decode token: %v", err)
+	}
+	if err := auth.ValidateIDTokenWithIssuer(tokBody.IDToken, ts.URL+"/v1", client.ID, "nonce-42"); err != nil {
+		t.Fatalf("ValidateIDTokenWithIssuer: %v", err)
+	}
 }

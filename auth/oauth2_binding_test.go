@@ -148,3 +148,90 @@ func TestOAuth2_StateCookieBinding(t *testing.T) {
 		t.Fatalf("callback with another login's cookie must fail, got %q", loc)
 	}
 }
+
+func TestOAuth2_StateTTLPromptHintAndRetrieveError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	seenTTL := map[string]time.Duration{}
+	inner := NewMemoryStateStore()
+	recStore := NewFuncStateStore(
+		func(ctx context.Context, key, val string, ttl time.Duration) error {
+			seenTTL[key[:2]] = ttl
+			return inner.Set(ctx, key, val, ttl)
+		},
+		func(ctx context.Context, key string) (string, error) {
+			return inner.Pop(ctx, key)
+		},
+	)
+
+	var errCodeToReturn string
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": errCodeToReturn, "error_description": "raw upstream details"})
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	a := NewOAuth2BearerAuthenticator(OAuth2Config{
+		Provider:             &mockOAuth2Provider{user: &mockUser{id: uuid.New()}},
+		Endpoint:             oauth2.Endpoint{AuthURL: "https://idp.example/auth", TokenURL: tokenSrv.URL},
+		Scopes:               []string{"openid"},
+		ClientID:             "cid",
+		Domain:               "https://app.example",
+		BasePath:             "/auth",
+		LoginSuccessRedirect: "https://app.example/done",
+		Secret:               "test-secret-must-be-32-bytes-long",
+	}).SetStateStore(recStore).SetStateTTL(45 * time.Minute).EnableStateCookie()
+
+	r := gin.New()
+	a.RegisterRoutes(r.Group("/auth"))
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/auth/login?prompt=create&login_hint=user%40example.com", nil))
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	if loc.Query().Get("prompt") != "create" || loc.Query().Get("login_hint") != "user@example.com" {
+		t.Fatalf("expected prompt and login_hint forwarded, got %s", loc.RawQuery)
+	}
+	for _, prefix := range []string{"s:", "p:", "n:"} {
+		if seenTTL[prefix] != maxOAuthStateTTL {
+			t.Fatalf("ttl[%s] = %v, want capped %v", prefix, seenTTL[prefix], maxOAuthStateTTL)
+		}
+	}
+	var stateCookie *http.Cookie
+	for _, ck := range w.Result().Cookies() {
+		if ck.Name == stateCookieName {
+			stateCookie = ck
+		}
+	}
+	if stateCookie == nil || stateCookie.MaxAge != int(maxOAuthStateTTL.Seconds()) {
+		t.Fatalf("state cookie MaxAge = %+v, want %d", stateCookie, int(maxOAuthStateTTL.Seconds()))
+	}
+
+	wBad := httptest.NewRecorder()
+	r.ServeHTTP(wBad, httptest.NewRequest(http.MethodGet, "/auth/login?prompt=login&login_hint=bad%0Aline", nil))
+	locBad, _ := url.Parse(wBad.Header().Get("Location"))
+	if locBad.Query().Get("prompt") != "" || locBad.Query().Get("login_hint") != "" {
+		t.Fatalf("expected disallowed prompt/hint stripped, got %s", locBad.RawQuery)
+	}
+
+	runCallback := func(upstreamErr string) string {
+		errCodeToReturn = upstreamErr
+		st := "st-" + uuid.New().String()
+		ctx := context.Background()
+		_ = recStore.Set(ctx, "s:"+st, "1", time.Minute)
+		_ = recStore.Set(ctx, "p:"+st, "verifier", time.Minute)
+		_ = recStore.Set(ctx, "n:"+st, "nonce", time.Minute)
+		c := callbackRequest(st, &http.Cookie{Name: stateCookieName, Value: st})
+		a.callback(c)
+		return c.Writer.Header().Get("Location")
+	}
+
+	if got := parseQueryParam(t, runCallback("ai_plan_required"), "error"); got != "ai_plan_required" {
+		t.Fatalf("expected ai_plan_required preserved, got %q", got)
+	}
+	if got := parseQueryParam(t, runCallback("BAD-CODE!"), "error"); got != "token_exchange_failed" {
+		t.Fatalf("expected unsafe error code sanitized to token_exchange_failed, got %q", got)
+	}
+}

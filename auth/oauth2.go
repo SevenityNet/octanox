@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -48,12 +49,17 @@ type OAuth2BearerAuthenticator struct {
 	httpClient *http.Client
 	// Optional login-initiation cookie that binds the OAuth state to the browser that started the login.
 	stateCookie    bool
+	stateTTL       time.Duration
 	basePath       string
 	sessionManager *SessionManager
 }
 
-// stateCookieName is the login-initiation cookie set by /login and required by the callback when state binding is enabled.
-const stateCookieName = "octanox_oauth_state"
+const (
+	// stateCookieName is the login-initiation cookie set by /login and required by the callback when state binding is enabled.
+	stateCookieName      = "octanox_oauth_state"
+	defaultOAuthStateTTL = 5 * time.Minute
+	maxOAuthStateTTL     = 30 * time.Minute
+)
 
 // OAuth2Config holds the configuration for creating an OAuth2BearerAuthenticator.
 type OAuth2Config struct {
@@ -107,6 +113,22 @@ func (a *OAuth2BearerAuthenticator) SetHTTPTimeout(d time.Duration) *OAuth2Beare
 func (a *OAuth2BearerAuthenticator) SetHTTPClient(c *http.Client) *OAuth2BearerAuthenticator {
 	a.httpClient = c
 	return a
+}
+
+// SetStateTTL sets the lifetime of OAuth state, PKCE, nonce, and state cookie (default 5m, capped at 30m).
+func (a *OAuth2BearerAuthenticator) SetStateTTL(d time.Duration) *OAuth2BearerAuthenticator {
+	a.stateTTL = d
+	return a
+}
+
+func (a *OAuth2BearerAuthenticator) effectiveStateTTL() time.Duration {
+	if a.stateTTL <= 0 {
+		return defaultOAuthStateTTL
+	}
+	if a.stateTTL > maxOAuthStateTTL {
+		return maxOAuthStateTTL
+	}
+	return a.stateTTL
 }
 
 // SetSessionManager delegates JWT minting and validation to a shared SessionManager while keeping v1.3.0 behavior when unset.
@@ -213,40 +235,71 @@ func (a *OAuth2BearerAuthenticator) RegisterRoutes(r *gin.RouterGroup) {
 }
 
 func (a *OAuth2BearerAuthenticator) login(c *gin.Context) {
-	// Generate a state and PKCE pair
 	state := uuid.New().String()
 	ctx := c.Request.Context()
-	if err := a.stateStore.Set(ctx, "s:"+state, "1", 300*time.Second); err != nil {
+	stateTTL := a.effectiveStateTTL()
+	if err := a.stateStore.Set(ctx, "s:"+state, "1", stateTTL); err != nil {
 		a.redirectAuthError(c, "state_store_failed", "Failed to start OAuth login")
 		return
 	}
 	verifier, challenge := GeneratePKCE()
-	if err := a.stateStore.Set(ctx, "p:"+state, verifier, 600*time.Second); err != nil {
+	if err := a.stateStore.Set(ctx, "p:"+state, verifier, stateTTL); err != nil {
 		_, _ = a.stateStore.Pop(ctx, "s:"+state)
 		a.redirectAuthError(c, "state_store_failed", "Failed to start OAuth login")
 		return
 	}
 	nonce := GenerateNonce()
-	if err := a.stateStore.Set(ctx, "n:"+state, nonce, 600*time.Second); err != nil {
+	if err := a.stateStore.Set(ctx, "n:"+state, nonce, stateTTL); err != nil {
 		_, _ = a.stateStore.Pop(ctx, "s:"+state)
 		_, _ = a.stateStore.Pop(ctx, "p:"+state)
 		a.redirectAuthError(c, "state_store_failed", "Failed to start OAuth login")
 		return
 	}
 
-	// Request authorization code with PKCE (S256)
-	url := a.config.AuthCodeURL(state,
+	authOpts := []oauth2.AuthCodeOption{
 		oauth2.SetAuthURLParam("code_challenge", challenge),
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		oauth2.SetAuthURLParam("nonce", nonce),
-		// Ensure scopes are sent as a space-delimited string
 		oauth2.SetAuthURLParam("scope", strings.Join(a.config.Scopes, " ")),
-	)
+	}
+	if c.Query("prompt") == "create" {
+		authOpts = append(authOpts, oauth2.SetAuthURLParam("prompt", "create"))
+	}
+	if hint := sanitizeLoginHint(c.Query("login_hint")); hint != "" {
+		authOpts = append(authOpts, oauth2.SetAuthURLParam("login_hint", hint))
+	}
+	authURL := a.config.AuthCodeURL(state, authOpts...)
 
 	if a.stateCookie {
-		a.setStateCookie(c, state, 300)
+		a.setStateCookie(c, state, int(stateTTL.Seconds()))
 	}
-	c.Redirect(302, url)
+	c.Redirect(302, authURL)
+}
+
+func sanitizeLoginHint(raw string) string {
+	hint := strings.TrimSpace(raw)
+	if hint == "" || len(hint) > 254 {
+		return ""
+	}
+	for i := 0; i < len(hint); i++ {
+		if hint[i] < 0x20 || hint[i] == 0x7f {
+			return ""
+		}
+	}
+	return hint
+}
+
+func isSafeOAuthErrorCode(code string) bool {
+	if len(code) == 0 || len(code) > 64 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // setStateCookie scopes the state cookie to the callback path; SameSite=Lax still sends it on the IdP's top-level redirect.
@@ -315,7 +368,12 @@ func (a *OAuth2BearerAuthenticator) callback(c *gin.Context) {
 		oauth2.SetAuthURLParam("code_verifier", verifier),
 	)
 	if err != nil {
-		c.Redirect(302, a.loginSuccessRedirect+"?error="+url.QueryEscape("token_exchange_failed")+"&error_description="+url.QueryEscape("Token exchange failed"))
+		errCode := "token_exchange_failed"
+		var re *oauth2.RetrieveError
+		if errors.As(err, &re) && isSafeOAuthErrorCode(re.ErrorCode) {
+			errCode = re.ErrorCode
+		}
+		a.redirectAuthError(c, errCode, "Token exchange failed")
 		return
 	}
 

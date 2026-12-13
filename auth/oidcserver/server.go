@@ -115,6 +115,20 @@ type AuthorizeParams struct {
 	Nonce               string
 	CodeChallenge       string
 	CodeChallengeMethod string
+	Prompt              string
+	LoginHint           string
+}
+
+type IssueAuthCodeParams struct {
+	Subject             string
+	AuthTime            time.Time
+	ClientID            string
+	RedirectURI         string
+	State               string
+	Scope               string
+	Nonce               string
+	CodeChallenge       string
+	CodeChallengeMethod string
 }
 
 type Hooks struct {
@@ -122,7 +136,7 @@ type Hooks struct {
 	BuildClaims            func(ctx context.Context, subject string, client *Client, scopes []string) (map[string]any, error)
 	IssueAccessToken       func(ctx context.Context, client *Client, subject string, scopes []string, authTime time.Time) (*IssuedOAuthTokens, error)
 	AuthenticateUser       func(c *gin.Context) (*auth.Principal, error)
-	BuildAuthorizeRedirect func(client *Client, params AuthorizeParams) string
+	BuildAuthorizeRedirect func(c *gin.Context, client *Client, params AuthorizeParams) (string, error)
 }
 
 type Endpoints struct {
@@ -398,7 +412,10 @@ func (s *Server) AuthorizeHandler() gin.HandlerFunc {
 			}
 		}
 
-		target := s.cfg.Hooks.BuildAuthorizeRedirect(client, AuthorizeParams{
+		prompt := sanitizeAuthorizePrompt(c.Query("prompt"))
+		loginHint := sanitizeAuthorizeLoginHint(c.Query("login_hint"))
+
+		target, err := s.cfg.Hooks.BuildAuthorizeRedirect(c, client, AuthorizeParams{
 			ClientID:            client.ID,
 			RedirectURI:         redirectURI,
 			State:               state,
@@ -406,13 +423,52 @@ func (s *Server) AuthorizeHandler() gin.HandlerFunc {
 			Nonce:               nonce,
 			CodeChallenge:       codeChallenge,
 			CodeChallengeMethod: codeChallengeMethod,
+			Prompt:              prompt,
+			LoginHint:           loginHint,
 		})
+		if err != nil {
+			var oe *OAuthError
+			if errors.As(err, &oe) && oe != nil {
+				status := oe.Status
+				if status <= 0 {
+					status = http.StatusBadRequest
+				}
+				writeOAuthError(c, status, oe.Code, oe.Description)
+				return
+			}
+			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to build authorization redirect")
+			return
+		}
 		if target == "" {
 			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Authorization redirect URL is empty")
 			return
 		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("Pragma", "no-cache")
 		c.Redirect(http.StatusFound, target)
 	}
+}
+
+func sanitizeAuthorizePrompt(raw string) string {
+	switch raw {
+	case "create", "login":
+		return raw
+	default:
+		return ""
+	}
+}
+
+func sanitizeAuthorizeLoginHint(raw string) string {
+	hint := strings.TrimSpace(raw)
+	if hint == "" || len(hint) > 254 {
+		return ""
+	}
+	for i := 0; i < len(hint); i++ {
+		if hint[i] < 0x20 || hint[i] == 0x7f {
+			return ""
+		}
+	}
+	return hint
 }
 
 func (s *Server) PreflightHandler(clientIDParam string) gin.HandlerFunc {
@@ -465,6 +521,68 @@ func (s *Server) PreflightHandler(clientIDParam string) gin.HandlerFunc {
 	}
 }
 
+// IssueAuthorizationCode mints and stores a single-use authorization code for an authenticated subject.
+func (s *Server) IssueAuthorizationCode(ctx context.Context, params IssueAuthCodeParams) (string, error) {
+	return s.issueAuthorizationCode(ctx, params, false)
+}
+
+func (s *Server) issueAuthorizationCode(ctx context.Context, params IssueAuthCodeParams, allowEmptyRedirectURI bool) (string, error) {
+	if params.Subject == "" {
+		return "", &OAuthError{Code: "unauthorized", Description: "User is not authenticated", Status: http.StatusUnauthorized}
+	}
+	if params.State == "" {
+		return "", &OAuthError{Code: "invalid_request", Description: "State is missing", Status: http.StatusBadRequest}
+	}
+	if params.ClientID == "" {
+		return "", &OAuthError{Code: "invalid_request", Description: "Client ID is missing", Status: http.StatusBadRequest}
+	}
+	if !allowEmptyRedirectURI && params.RedirectURI == "" {
+		return "", &OAuthError{Code: "invalid_request", Description: "Redirect URI is missing", Status: http.StatusBadRequest}
+	}
+	if err := validatePKCEParams(params.CodeChallenge, params.CodeChallengeMethod); err != nil {
+		return "", &OAuthError{Code: "invalid_request", Description: err.Error(), Status: http.StatusBadRequest}
+	}
+
+	client, err := s.cfg.ClientStore.GetClient(ctx, params.ClientID)
+	if err != nil {
+		return "", &OAuthError{Code: "server_error", Description: "Failed to load client", Status: http.StatusInternalServerError}
+	}
+	if client == nil {
+		return "", &OAuthError{Code: "invalid_client", Description: "Unknown client ID", Status: http.StatusBadRequest}
+	}
+	if params.RedirectURI != "" && !client.AllowsRedirectURI(params.RedirectURI) {
+		return "", &OAuthError{Code: "invalid_request", Description: "Redirect URI mismatch", Status: http.StatusBadRequest}
+	}
+
+	code, err := generateAuthCode()
+	if err != nil {
+		return "", &OAuthError{Code: "server_error", Description: "Failed to generate authorization code", Status: http.StatusInternalServerError}
+	}
+
+	payload := authCodePayload{
+		Subject:             params.Subject,
+		ClientID:            client.ID,
+		RedirectURI:         params.RedirectURI,
+		State:               params.State,
+		Scope:               params.Scope,
+		Nonce:               params.Nonce,
+		CodeChallenge:       params.CodeChallenge,
+		CodeChallengeMethod: params.CodeChallengeMethod,
+	}
+	if !params.AuthTime.IsZero() {
+		payload.AuthTimeUnix = params.AuthTime.UTC().Unix()
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", &OAuthError{Code: "server_error", Description: "Failed to encode authorization state", Status: http.StatusInternalServerError}
+	}
+	if err := s.cfg.StateStore.Set(ctx, authCodeKey(code), string(encoded), s.cfg.AuthCodeTTL); err != nil {
+		return "", &OAuthError{Code: "server_error", Description: "Failed to store authorization code", Status: http.StatusInternalServerError}
+	}
+	return code, nil
+}
+
 func (s *Server) ApproveHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		principal, err := s.authenticateUser(c)
@@ -482,69 +600,29 @@ func (s *Server) ApproveHandler() gin.HandlerFunc {
 			return
 		}
 
-		state := firstParam(c, "state")
-		clientID := firstParam(c, "aid", "client_id")
-		redirectURI := firstParam(c, "redirect_uri", "redirect_url")
 		scope := firstParam(c, "scope")
-		nonce := firstParam(c, "nonce")
-		codeChallenge := firstParam(c, "code_challenge")
-		codeChallengeMethod := firstParam(c, "code_challenge_method")
-
-		if state == "" {
-			writeOAuthError(c, http.StatusBadRequest, "invalid_request", "State is missing")
-			return
-		}
-		if clientID == "" {
-			writeOAuthError(c, http.StatusBadRequest, "invalid_request", "Client ID is missing")
-			return
-		}
-		if err := validatePKCEParams(codeChallenge, codeChallengeMethod); err != nil {
-			writeOAuthError(c, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-
-		ctx := c.Request.Context()
-		client, err := s.cfg.ClientStore.GetClient(ctx, clientID)
-		if err != nil {
-			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to load client")
-			return
-		}
-		if client == nil {
-			writeOAuthError(c, http.StatusBadRequest, "invalid_client", "Unknown client ID")
-			return
-		}
-		if redirectURI != "" && !client.AllowsRedirectURI(redirectURI) {
-			writeOAuthError(c, http.StatusBadRequest, "invalid_request", "Redirect URI mismatch")
-			return
-		}
-
-		code, err := generateAuthCode()
-		if err != nil {
-			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to generate authorization code")
-			return
-		}
-
-		payload := authCodePayload{
+		code, err := s.issueAuthorizationCode(c.Request.Context(), IssueAuthCodeParams{
 			Subject:             principal.Subject,
-			ClientID:            client.ID,
-			RedirectURI:         redirectURI,
-			State:               state,
+			AuthTime:            principal.AuthTime,
+			ClientID:            firstParam(c, "aid", "client_id"),
+			RedirectURI:         firstParam(c, "redirect_uri", "redirect_url"),
+			State:               firstParam(c, "state"),
 			Scope:               scope,
-			Nonce:               nonce,
-			CodeChallenge:       codeChallenge,
-			CodeChallengeMethod: codeChallengeMethod,
-		}
-		if !principal.AuthTime.IsZero() {
-			payload.AuthTimeUnix = principal.AuthTime.UTC().Unix()
-		}
-
-		encoded, err := json.Marshal(payload)
+			Nonce:               firstParam(c, "nonce"),
+			CodeChallenge:       firstParam(c, "code_challenge"),
+			CodeChallengeMethod: firstParam(c, "code_challenge_method"),
+		}, true)
 		if err != nil {
-			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to encode authorization state")
-			return
-		}
-		if err := s.cfg.StateStore.Set(ctx, authCodeKey(code), string(encoded), s.cfg.AuthCodeTTL); err != nil {
-			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to store authorization code")
+			var oe *OAuthError
+			if errors.As(err, &oe) && oe != nil {
+				status := oe.Status
+				if status <= 0 {
+					status = http.StatusInternalServerError
+				}
+				writeOAuthError(c, status, oe.Code, oe.Description)
+				return
+			}
+			writeOAuthError(c, http.StatusInternalServerError, "server_error", "Failed to issue authorization code")
 			return
 		}
 

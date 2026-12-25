@@ -212,6 +212,8 @@ func TestValidateExternalIDToken(t *testing.T) {
 		{"no kid with two fitting keys", []map[string]any{rsaJWK("", k1, nil), rsaJWK("", k2, nil)}, rs256, k1, "", ErrIDTokenSignature},
 		{"no kid with only an encryption key", []map[string]any{rsaJWK("e", k1, enc)}, rs256, k1, "", ErrIDTokenSignature},
 		{"kid of an encryption key", []map[string]any{rsaJWK("e", k1, enc)}, rs256, k1, "e", ErrIDTokenSignature},
+		{"kid shared by two key types", []map[string]any{ecJWK, rsaJWK("ec", k1, nil)}, rs256, k1, "ec", nil},
+		{"kid shared by two fitting keys", []map[string]any{rsaJWK("a", k1, nil), rsaJWK("a", k2, nil)}, rs256, k1, "a", ErrIDTokenSignature},
 		{"unknown kid", []map[string]any{rsaJWK("a", k1, nil)}, rs256, k1, "b", ErrIDTokenSignature},
 		{"foreign signature", []map[string]any{rsaJWK("a", k1, nil)}, rs256, k2, "a", ErrIDTokenSignature},
 		{"unsigned token", []map[string]any{rsaJWK("a", k1, nil)}, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, "a", ErrIDTokenSignature},

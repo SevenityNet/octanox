@@ -104,6 +104,12 @@ var (
 	ErrRedirectInvalid       = &AuthError{Code: "invalid_redirect", Status: http.StatusBadRequest, Message: "Invalid redirect URL"}
 	ErrAccountNotLinked      = &AuthError{Code: "account_not_linked", Status: http.StatusNotFound, Message: "External account is not linked"}
 	ErrProviderAlreadyLinked = &AuthError{Code: "provider_already_linked", Status: http.StatusConflict, Message: "External account is already linked"}
+	ErrOIDCIssuer            = &AuthError{Code: "oidc_issuer_invalid", Status: http.StatusBadGateway, Message: "Identity provider is unreachable or its discovery document or keys are invalid"}
+	ErrIDTokenSignature      = &AuthError{Code: "id_token_signature_invalid", Status: http.StatusUnauthorized, Message: "ID token signature cannot be verified with the identity provider's keys"}
+	ErrIDTokenAudience       = &AuthError{Code: "id_token_audience_invalid", Status: http.StatusUnauthorized, Message: "ID token was issued for a different client"}
+	ErrIDTokenExpired        = &AuthError{Code: "id_token_expired", Status: http.StatusUnauthorized, Message: "ID token is expired"}
+	ErrIDTokenNonce          = &AuthError{Code: "id_token_nonce_mismatch", Status: http.StatusUnauthorized, Message: "ID token nonce does not match"}
+	ErrIDTokenClaim          = &AuthError{Code: "id_token_claim_invalid", Status: http.StatusUnauthorized, Message: "ID token is missing a required claim or has an invalid one"}
 )
 
 type ErrorWriter func(c *gin.Context, err error)

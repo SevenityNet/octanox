@@ -422,6 +422,9 @@ func parseAKPJWK(k jwkKey) (parsedJWK, bool) {
 }
 
 func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now time.Time, external bool) (oidcCacheEntry, error) {
+	if external && (!strings.HasPrefix(issuer, "https://") || strings.ContainsAny(issuer, "?#")) {
+		return oidcCacheEntry{}, errors.New("issuer must use https and have no query or fragment")
+	}
 	discoveryURL := strings.TrimRight(issuer, "/") + "/.well-known/openid-configuration"
 	var disc oidcDiscovery
 	discHeaders, err := fetchJSONBoundedWithHeaders(ctx, client, discoveryURL, &disc)
@@ -434,8 +437,8 @@ func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now 
 	if disc.Issuer != issuer {
 		return oidcCacheEntry{}, errors.New("discovery issuer mismatch")
 	}
-	if external && (!strings.HasPrefix(issuer, "https://") || !strings.HasPrefix(disc.JWKSURI, "https://")) {
-		return oidcCacheEntry{}, errors.New("issuer and jwks_uri must use https")
+	if external && !strings.HasPrefix(disc.JWKSURI, "https://") {
+		return oidcCacheEntry{}, errors.New("jwks_uri must use https")
 	}
 
 	var jwks jwksResponse
@@ -578,10 +581,13 @@ func parseAndVerifyIDToken(idToken string, keys []parsedJWK, issuer string, clie
 		if kid == "" && !external {
 			return nil, errors.New("missing kid")
 		}
-		if kid == "" {
-			fitting := slices.DeleteFunc(slices.Clone(keys), func(k parsedJWK) bool { return !k.allowedAlgs[t.Method.Alg()] })
+		if external {
+			// Keys of different types may share a kid (RFC 7517), so the algorithm decides and exactly one key must fit.
+			fitting := slices.DeleteFunc(slices.Clone(keys), func(k parsedJWK) bool {
+				return kid != "" && k.kid != kid || !k.allowedAlgs[t.Method.Alg()]
+			})
 			if len(fitting) != 1 {
-				return nil, fmt.Errorf("%w: token names no key and %d keys fit", errUnknownKID, len(fitting))
+				return nil, fmt.Errorf("%w: %d keys fit", errUnknownKID, len(fitting))
 			}
 			return fitting[0].key, nil
 		}

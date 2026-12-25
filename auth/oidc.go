@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -36,6 +37,11 @@ const (
 	oidcMaxCachedIssuers   = 64
 	oidcMinRSAModulusBits  = 2048
 	oidcMaxRSAExponentByte = 4
+	oidcLeeway             = 30 * time.Second
+	oidcMaxSubjectChars    = 255
+	// An untrusted issuer could otherwise burn over 30s of CPU per login with a 1 Mbit modulus.
+	oidcMaxExternalRSAModulusBits = 8192
+	oidcMaxExternalKeys           = 100
 )
 
 var allowedOIDCAlgs = []string{
@@ -136,12 +142,13 @@ type jwksResponse struct {
 }
 
 type parsedJWK struct {
+	kid         string
 	key         any
 	allowedAlgs map[string]bool
 }
 
 type oidcCacheEntry struct {
-	keys        map[string]parsedJWK
+	keys        []parsedJWK
 	fetchedAt   time.Time
 	lastRefresh time.Time
 	expiresAt   time.Time
@@ -153,6 +160,8 @@ type oidcCache struct {
 	now             func() time.Time
 	refreshCooldown time.Duration
 	maxEntries      int
+	// external selects the rules of ValidateExternalIDToken, whose parsed keys must never reach the other callers.
+	external bool
 }
 
 func newOIDCCache() *oidcCache {
@@ -165,6 +174,14 @@ func newOIDCCache() *oidcCache {
 }
 
 var defaultOIDCCache = newOIDCCache()
+
+var externalOIDCCache = newExternalOIDCCache()
+
+func newExternalOIDCCache() *oidcCache {
+	c := newOIDCCache()
+	c.external = true
+	return c
+}
 
 func (c *oidcCache) currentTime() time.Time {
 	if c != nil && c.now != nil {
@@ -288,8 +305,8 @@ func parseCacheTTL(headers ...http.Header) time.Duration {
 	return minTTL
 }
 
-func parseJWK(k jwkKey) (parsedJWK, bool) {
-	if k.Kid == "" {
+func parseJWK(k jwkKey, external bool) (parsedJWK, bool) {
+	if k.Kid == "" && !external {
 		return parsedJWK{}, false
 	}
 	if k.Use != "" && k.Use != "sig" {
@@ -300,7 +317,7 @@ func parseJWK(k jwkKey) (parsedJWK, bool) {
 	}
 	switch k.Kty {
 	case "RSA":
-		return parseRSAJWK(k)
+		return parseRSAJWK(k, external)
 	case "EC":
 		return parseECJWK(k)
 	case "AKP":
@@ -310,7 +327,7 @@ func parseJWK(k jwkKey) (parsedJWK, bool) {
 	}
 }
 
-func parseRSAJWK(k jwkKey) (parsedJWK, bool) {
+func parseRSAJWK(k jwkKey, external bool) (parsedJWK, bool) {
 	if k.N == "" || k.E == "" {
 		return parsedJWK{}, false
 	}
@@ -320,7 +337,7 @@ func parseRSAJWK(k jwkKey) (parsedJWK, bool) {
 		return parsedJWK{}, false
 	}
 	n := new(big.Int).SetBytes(nBytes)
-	if n.BitLen() < oidcMinRSAModulusBits {
+	if n.BitLen() < oidcMinRSAModulusBits || external && n.BitLen() > oidcMaxExternalRSAModulusBits {
 		return parsedJWK{}, false
 	}
 	e := 0
@@ -336,7 +353,11 @@ func parseRSAJWK(k jwkKey) (parsedJWK, bool) {
 	} else if !allowedRSAAlgs[alg] {
 		return parsedJWK{}, false
 	}
-	return parsedJWK{key: &rsa.PublicKey{N: n, E: e}, allowedAlgs: map[string]bool{alg: true}}, true
+	algs := map[string]bool{alg: true}
+	if k.Alg == "" && external {
+		algs = allowedRSAAlgs
+	}
+	return parsedJWK{key: &rsa.PublicKey{N: n, E: e}, allowedAlgs: algs}, true
 }
 
 func parseECJWK(k jwkKey) (parsedJWK, bool) {
@@ -400,7 +421,7 @@ func parseAKPJWK(k jwkKey) (parsedJWK, bool) {
 	return parsedJWK{key: pub, allowedAlgs: map[string]bool{k.Alg: true}}, true
 }
 
-func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now time.Time) (oidcCacheEntry, error) {
+func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now time.Time, external bool) (oidcCacheEntry, error) {
 	discoveryURL := strings.TrimRight(issuer, "/") + "/.well-known/openid-configuration"
 	var disc oidcDiscovery
 	discHeaders, err := fetchJSONBoundedWithHeaders(ctx, client, discoveryURL, &disc)
@@ -413,6 +434,9 @@ func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now 
 	if disc.Issuer != issuer {
 		return oidcCacheEntry{}, errors.New("discovery issuer mismatch")
 	}
+	if external && (!strings.HasPrefix(issuer, "https://") || !strings.HasPrefix(disc.JWKSURI, "https://")) {
+		return oidcCacheEntry{}, errors.New("issuer and jwks_uri must use https")
+	}
 
 	var jwks jwksResponse
 	jwksHeaders, err := fetchJSONBoundedWithHeaders(ctx, client, disc.JWKSURI, &jwks)
@@ -420,14 +444,15 @@ func fetchOIDCKeys(ctx context.Context, client *http.Client, issuer string, now 
 		return oidcCacheEntry{}, err
 	}
 
-	keys := make(map[string]parsedJWK, len(jwks.Keys))
+	if external && len(jwks.Keys) > oidcMaxExternalKeys {
+		return oidcCacheEntry{}, errors.New("too many keys")
+	}
+
+	keys := make([]parsedJWK, 0, len(jwks.Keys))
 	for _, k := range jwks.Keys {
-		parsed, ok := parseJWK(k)
-		if !ok {
-			continue
-		}
-		if _, exists := keys[k.Kid]; !exists {
-			keys[k.Kid] = parsed
+		if parsed, ok := parseJWK(k, external); ok {
+			parsed.kid = k.Kid
+			keys = append(keys, parsed)
 		}
 	}
 	ttl := parseCacheTTL(discHeaders, jwksHeaders)
@@ -466,7 +491,55 @@ func validateIDTokenWithIssuer(ctx context.Context, client *http.Client, idToken
 	return validateIDTokenWithIssuerCached(ctx, client, defaultOIDCCache, idToken, issuer, clientID, expectedNonce, allowedAlgs)
 }
 
-var errUnknownKID = errors.New("unknown kid")
+// ValidateExternalIDToken validates an ID token of an untrusted third-party issuer and returns its claims; client makes every request and must itself refuse private addresses and redirects.
+func ValidateExternalIDToken(ctx context.Context, client *http.Client, idToken string, issuer string, clientID string, expectedNonce string) (map[string]any, error) {
+	if client == nil || clientID == "" || expectedNonce == "" {
+		return nil, errors.New("oauth: HTTP client, client ID and nonce are required")
+	}
+	claims, err := validateIDTokenWithIssuerCached(ctx, boundedHTTPClient(client, client.Timeout), externalOIDCCache, idToken, issuer, clientID, expectedNonce, nil)
+	if err != nil {
+		return nil, classifyIDTokenError(err)
+	}
+	aud, _ := claims.GetAudience()
+	azp, hasAZP := claims["azp"]
+	if hasAZP && azp != clientID {
+		return nil, ErrIDTokenAudience.Wrap(errors.New("azp is not the client ID"))
+	}
+	if !hasAZP && len(aud) > 1 {
+		return nil, ErrIDTokenClaim.Wrap(errors.New("azp is required with several audiences"))
+	}
+	if iat, err := claims.GetIssuedAt(); err != nil || iat == nil || iat.After(time.Now().Add(oidcLeeway)) {
+		return nil, ErrIDTokenClaim.Wrap(errors.New("iat is missing, invalid or in the future"))
+	}
+	if sub, _ := claims["sub"].(string); sub == "" || utf8.RuneCountInString(sub) > oidcMaxSubjectChars {
+		return nil, ErrIDTokenClaim.Wrap(errors.New("sub is missing, not a string or too long"))
+	}
+	return claims, nil
+}
+
+// classifyIDTokenError relies on jwt wrapping every parse failure in one of its sentinels, so anything else came from fetching the keys.
+func classifyIDTokenError(err error) error {
+	switch {
+	case errors.Is(err, errNonceMismatch):
+		return ErrIDTokenNonce.Wrap(err)
+	case errors.Is(err, jwt.ErrTokenInvalidAudience):
+		return ErrIDTokenAudience.Wrap(err)
+	case errors.Is(err, jwt.ErrTokenExpired):
+		return ErrIDTokenExpired.Wrap(err)
+	case errors.Is(err, errMissingNonce), errors.Is(err, jwt.ErrTokenInvalidClaims):
+		return ErrIDTokenClaim.Wrap(err)
+	case errors.Is(err, jwt.ErrTokenMalformed), errors.Is(err, jwt.ErrTokenUnverifiable), errors.Is(err, jwt.ErrTokenSignatureInvalid):
+		return ErrIDTokenSignature.Wrap(err)
+	default:
+		return ErrOIDCIssuer.Wrap(err)
+	}
+}
+
+var (
+	errUnknownKID    = errors.New("unknown kid")
+	errMissingNonce  = errors.New("missing nonce")
+	errNonceMismatch = errors.New("nonce mismatch")
+)
 
 func validateIDTokenWithIssuerCached(ctx context.Context, client *http.Client, cache *oidcCache, idToken string, issuer string, clientID string, expectedNonce string, allowedAlgs []string) (jwt.MapClaims, error) {
 	effectiveAlgs, err := resolveOIDCAlgs(allowedAlgs)
@@ -474,48 +547,58 @@ func validateIDTokenWithIssuerCached(ctx context.Context, client *http.Client, c
 		return nil, err
 	}
 	now := cache.currentTime()
+	external := cache != nil && cache.external
 
 	entry, fromCache := cache.get(issuer, now)
 	if !fromCache {
-		entry, err = fetchOIDCKeys(ctx, client, issuer, now)
+		entry, err = fetchOIDCKeys(ctx, client, issuer, now, external)
 		if err != nil {
 			return nil, err
 		}
 		cache.set(issuer, entry)
 	}
 
-	claims, err := parseAndVerifyIDToken(idToken, entry.keys, issuer, clientID, expectedNonce, effectiveAlgs)
-	if err != nil && fromCache && errors.Is(err, errUnknownKID) && cache.tryBeginRefresh(issuer, now) {
-		refreshed, fetchErr := fetchOIDCKeys(ctx, client, issuer, now)
+	claims, err := parseAndVerifyIDToken(idToken, entry.keys, issuer, clientID, expectedNonce, effectiveAlgs, external)
+	// Without a kid, a rotated key shows up only as a bad signature.
+	stale := errors.Is(err, errUnknownKID) || external && errors.Is(err, jwt.ErrTokenSignatureInvalid)
+	if fromCache && stale && cache.tryBeginRefresh(issuer, now) {
+		refreshed, fetchErr := fetchOIDCKeys(ctx, client, issuer, now, external)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
 		cache.set(issuer, refreshed)
-		return parseAndVerifyIDToken(idToken, refreshed.keys, issuer, clientID, expectedNonce, effectiveAlgs)
+		return parseAndVerifyIDToken(idToken, refreshed.keys, issuer, clientID, expectedNonce, effectiveAlgs, external)
 	}
 	return claims, err
 }
 
-func parseAndVerifyIDToken(idToken string, pubByKid map[string]parsedJWK, issuer string, clientID string, expectedNonce string, allowedAlgs []string) (jwt.MapClaims, error) {
+func parseAndVerifyIDToken(idToken string, keys []parsedJWK, issuer string, clientID string, expectedNonce string, allowedAlgs []string, external bool) (jwt.MapClaims, error) {
 	token, err := jwt.Parse(idToken, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
-		if kid == "" {
+		if kid == "" && !external {
 			return nil, errors.New("missing kid")
 		}
-		jwk, ok := pubByKid[kid]
-		if !ok {
+		if kid == "" {
+			fitting := slices.DeleteFunc(slices.Clone(keys), func(k parsedJWK) bool { return !k.allowedAlgs[t.Method.Alg()] })
+			if len(fitting) != 1 {
+				return nil, fmt.Errorf("%w: token names no key and %d keys fit", errUnknownKID, len(fitting))
+			}
+			return fitting[0].key, nil
+		}
+		i := slices.IndexFunc(keys, func(k parsedJWK) bool { return k.kid == kid })
+		if i < 0 {
 			return nil, errUnknownKID
 		}
-		if !jwk.allowedAlgs[t.Method.Alg()] {
+		if !keys[i].allowedAlgs[t.Method.Alg()] {
 			return nil, errors.New("unexpected signing method")
 		}
-		return jwk.key, nil
+		return keys[i].key, nil
 	},
 		jwt.WithValidMethods(allowedAlgs),
 		jwt.WithAudience(clientID),
 		jwt.WithIssuer(issuer),
 		jwt.WithExpirationRequired(),
-		jwt.WithLeeway(30*time.Second),
+		jwt.WithLeeway(oidcLeeway),
 	)
 	if err != nil {
 		return nil, err
@@ -530,11 +613,11 @@ func parseAndVerifyIDToken(idToken string, pubByKid map[string]parsedJWK, issuer
 	if expectedNonce != "" {
 		nonceVal, has := claims["nonce"]
 		if !has {
-			return nil, errors.New("missing nonce")
+			return nil, errMissingNonce
 		}
 		nonceStr, ok2 := nonceVal.(string)
 		if !ok2 || nonceStr != expectedNonce {
-			return nil, errors.New("nonce mismatch")
+			return nil, errNonceMismatch
 		}
 	}
 	return claims, nil

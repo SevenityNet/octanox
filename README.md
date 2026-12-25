@@ -160,6 +160,7 @@ app.Authenticate(&myOAuth2Provider{}).
 
 - `EnableOIDCValidation(issuer)` verifies ID-token signatures against JWKS (`RS256/384/512`, `PS256/384/512`, `ES256/384/512`, `ML-DSA-44/65/87`), `iss`, `aud`, `exp`, and fails closed when the nonce is missing.
 - `SetAllowedOIDCAlgs(algs)` narrows accepted ID-token signing algorithms (e.g. pinning `ML-DSA-65` to block downgrade attacks against multi-key JWKS).
+- `ValidateExternalIDToken(ctx, client, idToken, issuer, clientID, nonce)` validates ID tokens of untrusted issuers (e.g. a customer's own IdP) with your SSRF-safe client; it also checks `azp`, `iat` and `sub`, and reports failures as `ErrOIDCIssuer`, `ErrIDTokenSignature`, `ErrIDTokenAudience`, `ErrIDTokenExpired`, `ErrIDTokenNonce` or `ErrIDTokenClaim`.
 - Implementing `auth.OAuth2IDTokenUserProvider` (`ProvideForLoginWithIDToken`) passes validated ID-token claims (including `sub`) to your provider so it can cross-check `/userinfo` or `/users/@me` before account lookup/upsert.
 
 ### Login Pipeline & MFA Policy (`octanox/auth`)
